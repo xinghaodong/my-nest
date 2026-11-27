@@ -1,0 +1,232 @@
+import { BadRequestException, Body, Controller, Get, Post, Query, Req, Res } from '@nestjs/common';
+import { Request, Response } from 'express';
+import { LowcodeCrudService, SseEventCallback } from './lowcode-crud.service';
+import {
+    BatchDeleteRecordDto,
+    ConvertFormDesignDto,
+    CreateRecordDto,
+    DeleteCrudPageDto,
+    DeleteRecordDto,
+    GenerateCrudDto,
+    PublishMenuDto,
+    QueryCrudPageDto,
+    QueryRecordsDto,
+    RecordDetailDto,
+    SaveCrudPageDto,
+    StartRecordApprovalDto,
+    UpdateRecordDto,
+} from './dto/lowcode-crud.dto';
+
+@Controller('lowcode-crud')
+export class LowcodeCrudController {
+    constructor(private readonly lowcodeCrudService: LowcodeCrudService) {}
+
+    /**
+     * AI 一句话生成完整 CRUD IR（非流式）
+     */
+    @Post('generate')
+    async generate(@Body() dto: GenerateCrudDto) {
+        return await this.lowcodeCrudService.generateSchema(dto);
+    }
+
+    /**
+     * AI 一句话生成完整 CRUD IR（SSE 流式 POST）
+     */
+    @Post('generate/stream')
+    async generateStreamPost(@Body() dto: GenerateCrudDto, @Req() req: Request, @Res() res: Response) {
+        await this.handleStream(dto, req, res);
+    }
+
+    /**
+     * AI 一句话生成完整 CRUD IR（SSE 流式 GET）
+     */
+    @Get('generate/stream')
+    async generateStreamGet(
+        @Query('prompt') prompt: string,
+        @Query('existingCode') existingCode: string,
+        @Query('currentName') currentName: string,
+        @Query('currentDescription') currentDescription: string,
+        @Query('currentFieldsIr') currentFieldsIrRaw: string,
+        @Req() req: Request,
+        @Res() res: Response,
+    ) {
+        const cleanPrompt = typeof prompt === 'string' ? prompt.trim() : '';
+        if (!cleanPrompt) {
+            this.initSseHeaders(res);
+            res.write(`event: error\ndata: ${JSON.stringify({ type: 'error', message: '请输入业务模块描述 prompt' })}\n\n`);
+            res.end();
+            return;
+        }
+        let currentFieldsIr: any[] | undefined;
+        if (typeof currentFieldsIrRaw === 'string' && currentFieldsIrRaw.trim()) {
+            try {
+                const parsed = JSON.parse(currentFieldsIrRaw);
+                if (Array.isArray(parsed)) currentFieldsIr = parsed;
+            } catch {
+                // ignore malformed query JSON
+            }
+        }
+        await this.handleStream(
+            { prompt: cleanPrompt, existingCode, currentName, currentDescription, currentFieldsIr },
+            req,
+            res,
+        );
+    }
+
+    /**
+     * 保存/更新低代码页面定义
+     */
+    @Post('savePage')
+    async savePage(@Body() dto: SaveCrudPageDto, @Req() req: any) {
+        return await this.lowcodeCrudService.savePage(dto, req?.user);
+    }
+
+    /**
+     * 分页查询低代码页面列表
+     */
+    @Get('listPages')
+    async listPages(@Query() query: QueryCrudPageDto) {
+        return await this.lowcodeCrudService.listPages(query);
+    }
+
+    /**
+     * 将表单设计器模型一键转化为低代码 CRUD 台账页面（幂等）
+     */
+    @Post('convertFromFormDesign')
+    async convertFromFormDesign(@Body() dto: ConvertFormDesignDto, @Req() req: any) {
+        return await this.lowcodeCrudService.convertFromFormDesign(dto, req?.user);
+    }
+
+    /**
+     * 查询页面详情（支持 id 或 code）
+     */
+    @Get('getPageDetail')
+    async getPageDetail(@Query('id') id?: string, @Query('code') code?: string) {
+        let parsedId: number | undefined;
+        if (id !== undefined && id !== '') {
+            parsedId = Number(id);
+            if (!Number.isInteger(parsedId) || parsedId <= 0) {
+                throw new BadRequestException('参数 id 必须为正整数');
+            }
+        }
+        return await this.lowcodeCrudService.getPageDetail(parsedId, code);
+    }
+
+    /**
+     * 删除低代码页面及其运行态数据
+     */
+    @Post('deletePage')
+    async deletePage(@Body() dto: DeleteCrudPageDto, @Req() req: any) {
+        return await this.lowcodeCrudService.deletePage(dto, req?.user);
+    }
+
+    /**
+     * 查询低代码页面已发布的系统菜单详情
+     */
+    @Get('publishedMenu')
+    async getPublishedMenu(@Query('code') code?: string) {
+        return await this.lowcodeCrudService.getPublishedMenu(code);
+    }
+
+    /**
+     * 为父级目录增量补充角色访问权限
+     */
+    @Post('publishedMenu/syncParentRoles')
+    async syncParentMenuRoles(@Body('parentId') parentId: number, @Body('roleIds') roleIds: number[]) {
+        return await this.lowcodeCrudService.syncParentMenuRoles(Number(parentId), roleIds);
+    }
+
+    /**
+     * 一键发布低代码页面到系统菜单
+     */
+    @Post('publishMenu')
+    async publishMenu(@Body() dto: PublishMenuDto) {
+        return await this.lowcodeCrudService.publishMenu(dto);
+    }
+
+    /**
+     * 运行态数据分页列表（含白名单 JSON 安全检索）
+     */
+    @Post('records/list')
+    async listRecords(@Body() dto: QueryRecordsDto) {
+        return await this.lowcodeCrudService.listRecords(dto);
+    }
+
+    /**
+     * 运行态单条记录完整详情（按需查询，包含大文本与附件字段）
+     */
+    @Post('records/detail')
+    async getRecordDetail(@Body() dto: RecordDetailDto) {
+        return await this.lowcodeCrudService.getRecordDetail(dto);
+    }
+
+    /**
+     * 运行态新增记录
+     */
+    @Post('records/create')
+    async createRecord(@Body() dto: CreateRecordDto, @Req() req: any) {
+        return await this.lowcodeCrudService.createRecord(dto, req?.user?.username);
+    }
+
+    /**
+     * 运行态更新记录
+     */
+    @Post('records/update')
+    async updateRecord(@Body() dto: UpdateRecordDto) {
+        return await this.lowcodeCrudService.updateRecord(dto);
+    }
+
+    /**
+     * 运行态删除单条记录
+     */
+    @Post('records/delete')
+    async deleteRecord(@Body() dto: DeleteRecordDto) {
+        return await this.lowcodeCrudService.deleteRecord(dto);
+    }
+
+    /**
+     * 运行态批量删除记录
+     */
+    @Post('records/batch-delete')
+    async batchDeleteRecords(@Body() dto: BatchDeleteRecordDto) {
+        return await this.lowcodeCrudService.batchDeleteRecords(dto);
+    }
+
+    /**
+     * 基于运行态记录一键发起关联工作流审批
+     */
+    @Post('records/startApproval')
+    async startRecordApproval(@Body() dto: StartRecordApprovalDto, @Req() req: any) {
+        return await this.lowcodeCrudService.startRecordApproval(dto, req?.user);
+    }
+
+    private initSseHeaders(res: Response) {
+        res.status(200);
+        res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-cache, no-transform');
+        res.setHeader('Connection', 'keep-alive');
+        res.setHeader('X-Accel-Buffering', 'no');
+        res.flushHeaders?.();
+    }
+
+    private async handleStream(dto: GenerateCrudDto, req: Request, res: Response) {
+        this.initSseHeaders(res);
+        let aborted = false;
+        req.on('close', () => {
+            aborted = true;
+        });
+
+        const emit: SseEventCallback = (eventName, payload) => {
+            if (aborted || res.writableEnded) return;
+            res.write(`event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`);
+        };
+
+        try {
+            await this.lowcodeCrudService.generateSchemaStream(dto, emit, () => aborted);
+        } finally {
+            if (!res.writableEnded) {
+                res.end();
+            }
+        }
+    }
+}

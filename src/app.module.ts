@@ -26,6 +26,8 @@ import { FundEstimateModule } from './fund-estimate/fund-estimate.module';
 import { AgentFlowModule } from './agent-flow/agent-flow.module';
 import { RedisModule } from './common/redis/redis.module';
 import { ReconstructionModule } from './reconstruction/reconstruction.module';
+import { LowcodeCrudModule } from './lowcode-crud/lowcode-crud.module';
+import { DictModule } from './systemSetting/dict/dict.module';
 
 @Module({
     imports: [
@@ -80,6 +82,8 @@ import { ReconstructionModule } from './reconstruction/reconstruction.module';
         FundEstimateModule,
         AgentFlowModule,
         ReconstructionModule,
+        LowcodeCrudModule,
+        DictModule,
     ],
     controllers: [AppController],
     providers: [AppService],

@@ -1,0 +1,31 @@
+import { Column, CreateDateColumn, Entity, Index, PrimaryGeneratedColumn, UpdateDateColumn } from 'typeorm';
+
+@Index('idx_crud_record_page_id_id', ['pageId', 'id'])
+@Index('idx_crud_record_page_created', ['pageId', 'created_at'])
+@Entity('crud_record')
+export class CrudRecord {
+    @PrimaryGeneratedColumn()
+    id: number;
+
+    @Column({ name: 'page_id' })
+    pageId: number;
+
+    @Index()
+    @Column({ name: 'page_code', length: 100 })
+    pageCode: string;
+
+    @Column({ type: 'json' })
+    data: Record<string, any>;
+
+    @Column({ name: 'created_by', length: 100, nullable: true })
+    createdBy?: string;
+
+    @Column({ name: 'approval_instance_id', type: 'bigint', nullable: true })
+    approvalInstanceId?: number | null;
+
+    @CreateDateColumn({ type: 'timestamp' })
+    created_at: Date;
+
+    @UpdateDateColumn({ type: 'timestamp' })
+    updated_at: Date;
+}
