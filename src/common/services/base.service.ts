@@ -3,6 +3,12 @@
 import { Repository, SelectQueryBuilder, ObjectLiteral } from 'typeorm';
 import { plainToInstance } from 'class-transformer';
 import { PaginationQueryDto, PageResult } from '../dto/pagination-query.dto';
+import { ApplyDataScopeOptions, DataScopeService, RequestUserContext } from '../data-scope/data-scope.service';
+
+export interface BaseDataScopeOption extends Omit<ApplyDataScopeOptions, 'alias'> {
+    service: DataScopeService;
+    currentUser?: RequestUserContext;
+}
 
 export interface QueryFieldOptions<T> {
     /** 实体在 QueryBuilder 中的别名，未提供时默认使用实体的 targetName 小写或 'entity' */
@@ -33,6 +39,9 @@ export interface QueryFieldOptions<T> {
 
     /** 默认排序规则，未指定时默认为 { [`${alias}.id`]: 'DESC' } */
     defaultOrder?: Record<string, 'ASC' | 'DESC'>;
+
+    /** 可选：统一行级数据权限过滤配置（由 DataScopeService 驱动） */
+    dataScope?: BaseDataScopeOption;
 }
 
 /**
@@ -64,6 +73,18 @@ export abstract class BaseService<T extends ObjectLiteral> {
         // 2. 执行自定义钩子 (先挂载 leftJoin 等关联关系与投影列)
         if (customBuilderHook) {
             await customBuilderHook(qb);
+        }
+
+        // 2.5 若开启通用行级数据权限配置，则按当前用户角色范围自动追加过滤条件
+        if (options.dataScope?.service) {
+            const scopeCtx = await options.dataScope.service.resolveUserScopeContext(options.dataScope.currentUser);
+            options.dataScope.service.applyDataScope(qb, scopeCtx, {
+                alias,
+                ownerIdCol: options.dataScope.ownerIdCol,
+                ownerNameCol: options.dataScope.ownerNameCol,
+                deptIdCol: options.dataScope.deptIdCol,
+                isPublicReadonly: options.dataScope.isPublicReadonly,
+            });
         }
 
         // 3. 全局关键字 keyword 模糊检索 (多字段 OR 连接)

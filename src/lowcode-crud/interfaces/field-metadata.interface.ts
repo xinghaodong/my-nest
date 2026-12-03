@@ -44,12 +44,15 @@ export interface FieldMetadata {
     group?: string;
 }
 
+export type TableVisibilityMode = 'rbac' | 'public_readonly';
+
 export interface TableConfig {
     title: string;
     pagination: boolean;
     showSelection: boolean;
     showIndex: boolean;
     operationWidth: number;
+    visibilityMode?: TableVisibilityMode;
 }
 
 export type FormLayoutMode = 'flat' | 'card' | 'tabs';

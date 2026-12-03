@@ -1,4 +1,4 @@
-import { IsArray, IsNotEmpty, IsNumber, IsOptional, IsString } from 'class-validator';
+import { IsArray, IsIn, IsNotEmpty, IsNumber, IsOptional, IsString } from 'class-validator';
 
 export class CreateRoleDto {
     id: number;
@@ -9,6 +9,11 @@ export class CreateRoleDto {
 
     @IsNumber()
     states: number;
+
+    @IsOptional()
+    @IsString()
+    @IsIn(['1', '2', '3', '4', '5'], { message: '数据权限范围必须为 1/2/3/4/5' })
+    dataScope?: string;
 
     updated_at?: Date;
 

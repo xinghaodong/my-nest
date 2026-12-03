@@ -145,19 +145,19 @@ export class LowcodeCrudController {
     }
 
     /**
-     * 运行态数据分页列表（含白名单 JSON 安全检索）
+     * 运行态数据分页列表（含白名单 JSON 安全检索 + 行级数据权限过滤）
      */
     @Post('records/list')
-    async listRecords(@Body() dto: QueryRecordsDto) {
-        return await this.lowcodeCrudService.listRecords(dto);
+    async listRecords(@Body() dto: QueryRecordsDto, @Req() req: any) {
+        return await this.lowcodeCrudService.listRecords(dto, req?.user);
     }
 
     /**
      * 运行态单条记录完整详情（按需查询，包含大文本与附件字段）
      */
     @Post('records/detail')
-    async getRecordDetail(@Body() dto: RecordDetailDto) {
-        return await this.lowcodeCrudService.getRecordDetail(dto);
+    async getRecordDetail(@Body() dto: RecordDetailDto, @Req() req: any) {
+        return await this.lowcodeCrudService.getRecordDetail(dto, req?.user);
     }
 
     /**
@@ -165,31 +165,31 @@ export class LowcodeCrudController {
      */
     @Post('records/create')
     async createRecord(@Body() dto: CreateRecordDto, @Req() req: any) {
-        return await this.lowcodeCrudService.createRecord(dto, req?.user?.username);
+        return await this.lowcodeCrudService.createRecord(dto, req?.user);
     }
 
     /**
      * 运行态更新记录
      */
     @Post('records/update')
-    async updateRecord(@Body() dto: UpdateRecordDto) {
-        return await this.lowcodeCrudService.updateRecord(dto);
+    async updateRecord(@Body() dto: UpdateRecordDto, @Req() req: any) {
+        return await this.lowcodeCrudService.updateRecord(dto, req?.user);
     }
 
     /**
      * 运行态删除单条记录
      */
     @Post('records/delete')
-    async deleteRecord(@Body() dto: DeleteRecordDto) {
-        return await this.lowcodeCrudService.deleteRecord(dto);
+    async deleteRecord(@Body() dto: DeleteRecordDto, @Req() req: any) {
+        return await this.lowcodeCrudService.deleteRecord(dto, req?.user);
     }
 
     /**
      * 运行态批量删除记录
      */
     @Post('records/batch-delete')
-    async batchDeleteRecords(@Body() dto: BatchDeleteRecordDto) {
-        return await this.lowcodeCrudService.batchDeleteRecords(dto);
+    async batchDeleteRecords(@Body() dto: BatchDeleteRecordDto, @Req() req: any) {
+        return await this.lowcodeCrudService.batchDeleteRecords(dto, req?.user);
     }
 
     /**

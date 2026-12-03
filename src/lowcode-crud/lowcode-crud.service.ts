@@ -39,13 +39,14 @@ import { Menu } from '../menus/entities/menu.entity';
 import { FormDesign } from '../form-design/entities/form-design.entity';
 import { ApprovalInstance } from '../logic-flow/entities/approval-instance.entity';
 import { LogicFlowService } from '../logic-flow/logic-flow.service';
+import {
+    DataScopeService,
+    RequestUserContext,
+    UserDataScopeContext,
+} from '../common/data-scope/data-scope.service';
 
 export type SseEventCallback = (eventName: 'think' | 'field' | 'done' | 'error', payload: Record<string, any>) => void;
-
-export interface RequestUserContext {
-    userId?: number;
-    username?: string;
-}
+export type { RequestUserContext };
 
 const RECORD_SYSTEM_KEYS = new Set([
     'pageId',
@@ -81,6 +82,8 @@ export class LowcodeCrudService implements OnModuleInit {
         private readonly dataSource: DataSource,
         @Optional()
         private readonly logicFlowService?: LogicFlowService,
+        @Optional()
+        private readonly dataScopeService?: DataScopeService,
     ) {}
 
     async onModuleInit(): Promise<void> {
@@ -693,17 +696,25 @@ export class LowcodeCrudService implements OnModuleInit {
     }
 
     /**
-     * 运行态数据分页查询（严格白名单校验 + 全参数化 JSON 查询，杜绝 SQL 注入）
+     * 运行态数据分页查询（严格白名单校验 + 全参数化 JSON 查询 + 行级数据权限过滤）
      */
-    async listRecords(dto: QueryRecordsDto) {
+    async listRecords(dto: QueryRecordsDto, currentUser?: RequestUserContext) {
         const pageEntity = await this.resolvePage(dto.pageId, dto.pageCode);
         const whitelist = this.buildFieldWhitelist(pageEntity.fieldsIr);
+        const scopeCtx = await this.resolveRecordScopeContext(currentUser);
 
         const page = Math.max(1, Number(dto.page ?? dto.pageNum) || 1);
         const pageSize = Math.min(100, Math.max(1, Number(dto.pageSize) || 10));
 
         const qb = this.recordRepo.createQueryBuilder('record');
         qb.where('record.pageId = :pageId', { pageId: pageEntity.id });
+
+        if (scopeCtx) {
+            this.getDataScopeService().applyDataScope(qb, scopeCtx, {
+                alias: 'record',
+                isPublicReadonly: this.isPublicReadonlyPage(pageEntity),
+            });
+        }
 
         // 1. 全局关键字搜索（仅作用在白名单内的 searchable 文本/枚举字段上）
         const keyword = typeof dto.keyword === 'string' ? dto.keyword.trim() : '';
@@ -888,14 +899,14 @@ export class LowcodeCrudService implements OnModuleInit {
 
         const [records, total] = await qb.getManyAndCount();
         const approvalMap = await this.fetchApprovalMap(records);
-        const list = records.map(r => this.formatRecordRow(r, visibleTableKeys, approvalMap));
+        const list = records.map(r => this.formatRecordRow(r, visibleTableKeys, approvalMap, currentUser, scopeCtx));
         return { list, total, page, pageSize };
     }
 
     /**
-     * 查询单条运行态记录完整详情（包含未在列表展示的富文本/长文本/附件字段）
+     * 查询单条运行态记录完整详情（包含未在列表展示的富文本/长文本/附件字段，含数据范围校验）
      */
-    async getRecordDetail(dto: RecordDetailDto) {
+    async getRecordDetail(dto: RecordDetailDto, currentUser?: RequestUserContext) {
         const record = await this.recordRepo.findOne({ where: { id: dto.id } });
         if (!record) {
             throw new NotFoundException(`未找到 ID 为 ${dto.id} 的记录`);
@@ -906,12 +917,26 @@ export class LowcodeCrudService implements OnModuleInit {
         if (dto.pageCode && record.pageCode !== dto.pageCode) {
             throw new BadRequestException('记录不属于指定页面');
         }
+
+        const scopeCtx = await this.resolveRecordScopeContext(currentUser);
+        if (scopeCtx) {
+            const pageEntity = await this.resolvePage(record.pageId, record.pageCode);
+            const allowed = this.getDataScopeService().canViewRecord(
+                record,
+                scopeCtx,
+                this.isPublicReadonlyPage(pageEntity),
+            );
+            if (!allowed) {
+                throw new ForbiddenException('无权查看该记录');
+            }
+        }
+
         const approvalMap = await this.fetchApprovalMap([record]);
-        return this.formatRecordRow(record, undefined, approvalMap);
+        return this.formatRecordRow(record, undefined, approvalMap, currentUser, scopeCtx);
     }
 
     /**
-     * 基于运行态台账记录一键发起关联工作流审批
+     * 基于运行态台账记录一键发起关联工作流审批（校验创建人所有权）
      */
     async startRecordApproval(dto: StartRecordApprovalDto, currentUser?: RequestUserContext) {
         if (!this.logicFlowService) {
@@ -933,6 +958,11 @@ export class LowcodeCrudService implements OnModuleInit {
         }
         if (!page.formDesignId) {
             throw new BadRequestException('当前模块尚未关联表单模型，请先保存模块配置');
+        }
+
+        const scopeCtx = await this.resolveRecordScopeContext(currentUser);
+        if (scopeCtx) {
+            this.getDataScopeService().assertRecordOwnership(record, currentUser, scopeCtx, '发起审批');
         }
 
         if (record.approvalInstanceId) {
@@ -970,28 +1000,35 @@ export class LowcodeCrudService implements OnModuleInit {
     }
 
     /**
-     * 新增运行态记录
+     * 新增运行态记录（自动记录创建人 ID 与所属部门 ID 快照）
      */
-    async createRecord(dto: CreateRecordDto, username?: string) {
+    async createRecord(dto: CreateRecordDto, userOrUsername?: string | RequestUserContext) {
+        const currentUser: RequestUserContext | undefined =
+            typeof userOrUsername === 'string'
+                ? { username: userOrUsername }
+                : userOrUsername;
         const page = await this.resolvePage(dto.pageId, dto.pageCode);
         this.ensurePageEnabled(page);
         const sanitizedData = this.sanitizeAndValidateRecordData(page.fieldsIr, dto.data, false);
+        const scopeCtx = await this.resolveRecordScopeContext(currentUser);
 
         const entity = this.recordRepo.create({
             pageId: page.id,
             pageCode: page.code,
             data: sanitizedData,
-            createdBy: username || 'system',
+            createdBy: currentUser?.username || 'system',
+            createdById: currentUser?.userId ? Number(currentUser.userId) : null,
+            deptId: scopeCtx?.organid ?? null,
         });
 
         const saved = await this.recordRepo.save(entity);
-        return this.formatRecordRow(saved);
+        return this.formatRecordRow(saved, undefined, undefined, currentUser, scopeCtx);
     }
 
     /**
-     * 更新运行态记录
+     * 更新运行态记录（校验记录所有权与审批锁定状态）
      */
-    async updateRecord(dto: UpdateRecordDto) {
+    async updateRecord(dto: UpdateRecordDto, currentUser?: RequestUserContext) {
         const record = await this.recordRepo.findOne({ where: { id: dto.id } });
         if (!record) {
             throw new NotFoundException(`未找到 ID 为 ${dto.id} 的记录`);
@@ -1002,6 +1039,10 @@ export class LowcodeCrudService implements OnModuleInit {
         if (record.pageId !== page.id) {
             throw new BadRequestException('记录与目标页面不匹配');
         }
+        const scopeCtx = await this.resolveRecordScopeContext(currentUser);
+        if (scopeCtx) {
+            this.getDataScopeService().assertRecordOwnership(record, currentUser, scopeCtx, '编辑');
+        }
         await this.assertRecordMutable(record, '编辑');
 
         const mergedInput = { ...(record.data || {}), ...(dto.data || {}) };
@@ -1009,13 +1050,13 @@ export class LowcodeCrudService implements OnModuleInit {
 
         record.data = sanitizedData;
         const saved = await this.recordRepo.save(record);
-        return this.formatRecordRow(saved);
+        return this.formatRecordRow(saved, undefined, undefined, currentUser, scopeCtx);
     }
 
     /**
-     * 删除单条运行态记录
+     * 删除单条运行态记录（校验记录所有权与审批锁定状态）
      */
-    async deleteRecord(dto: DeleteRecordDto): Promise<{ deleted: boolean; id: number }> {
+    async deleteRecord(dto: DeleteRecordDto, currentUser?: RequestUserContext): Promise<{ deleted: boolean; id: number }> {
         const record = await this.recordRepo.findOne({ where: { id: dto.id } });
         if (!record) {
             throw new NotFoundException(`未找到 ID 为 ${dto.id} 的记录`);
@@ -1028,6 +1069,10 @@ export class LowcodeCrudService implements OnModuleInit {
         }
         const page = await this.resolvePage(record.pageId, record.pageCode);
         this.ensurePageEnabled(page);
+        const scopeCtx = await this.resolveRecordScopeContext(currentUser);
+        if (scopeCtx) {
+            this.getDataScopeService().assertRecordOwnership(record, currentUser, scopeCtx, '删除');
+        }
         await this.assertRecordMutable(record, '删除');
 
         await this.recordRepo.delete(record.id);
@@ -1035,9 +1080,12 @@ export class LowcodeCrudService implements OnModuleInit {
     }
 
     /**
-     * 批量删除运行态记录
+     * 批量删除运行态记录（校验每条目标记录所有权与审批锁定状态）
      */
-    async batchDeleteRecords(dto: BatchDeleteRecordDto): Promise<{ deletedCount: number; ids: number[] }> {
+    async batchDeleteRecords(
+        dto: BatchDeleteRecordDto,
+        currentUser?: RequestUserContext,
+    ): Promise<{ deletedCount: number; ids: number[] }> {
         const validIds = (dto.ids || [])
             .map(id => Number(id))
             .filter(id => Number.isInteger(id) && id > 0);
@@ -1052,8 +1100,14 @@ export class LowcodeCrudService implements OnModuleInit {
             where.pageId = page.id;
         }
 
+        const scopeCtx = await this.resolveRecordScopeContext(currentUser);
         if (typeof this.recordRepo?.find === 'function') {
             const targets = await this.recordRepo.find({ where });
+            if (scopeCtx) {
+                for (const item of targets) {
+                    this.getDataScopeService().assertRecordOwnership(item, currentUser, scopeCtx, '批量删除');
+                }
+            }
             if (targets.some(r => Boolean(r.approvalInstanceId))) {
                 const approvalMap = await this.fetchApprovalMap(targets);
                 for (const item of targets) {
@@ -1244,6 +1298,24 @@ export class LowcodeCrudService implements OnModuleInit {
         }
     }
 
+    private getDataScopeService(): DataScopeService {
+        if (this.dataScopeService) {
+            return this.dataScopeService;
+        }
+        return new DataScopeService(this.dataSource);
+    }
+
+    private async resolveRecordScopeContext(currentUser?: RequestUserContext): Promise<UserDataScopeContext | null> {
+        if (!currentUser || (!currentUser.userId && !currentUser.username)) {
+            return null;
+        }
+        return await this.getDataScopeService().resolveUserScopeContext(currentUser);
+    }
+
+    private isPublicReadonlyPage(page?: CrudPage | null): boolean {
+        return page?.tableConfig?.visibilityMode === 'public_readonly';
+    }
+
     /**
      * 将 CrudRecord 展平为 ProTable 可直接消费的行对象（列表模式按 showInTable 裁剪字段，详情模式返回完整 data）
      */
@@ -1251,6 +1323,8 @@ export class LowcodeCrudService implements OnModuleInit {
         record: CrudRecord,
         visibleTableKeys?: Set<string>,
         approvalMap?: Map<number, any>,
+        currentUser?: RequestUserContext,
+        scopeCtx?: UserDataScopeContext | null,
     ): Record<string, any> {
         const safeData = record.data && typeof record.data === 'object' ? record.data : {};
         const instanceId = record.approvalInstanceId ? Number(record.approvalInstanceId) : null;
@@ -1261,6 +1335,9 @@ export class LowcodeCrudService implements OnModuleInit {
             approvalSuspended: Boolean(inst?.formData?._isSuspended),
             approvalWorkflowId: inst?.workflowId ? Number(inst.workflowId) : null,
         };
+        const canOperate = scopeCtx
+            ? this.getDataScopeService().canOperateRecord(record, currentUser, scopeCtx)
+            : true;
 
         if (visibleTableKeys) {
             const projected: Record<string, any> = {};
@@ -1276,6 +1353,9 @@ export class LowcodeCrudService implements OnModuleInit {
                 pageId: record.pageId,
                 pageCode: record.pageCode,
                 createdBy: record.createdBy,
+                createdById: record.createdById ?? null,
+                deptId: record.deptId ?? null,
+                canOperate,
                 created_at: record.created_at,
                 updated_at: record.updated_at,
             };
@@ -1289,6 +1369,9 @@ export class LowcodeCrudService implements OnModuleInit {
             pageCode: record.pageCode,
             data: safeData,
             createdBy: record.createdBy,
+            createdById: record.createdById ?? null,
+            deptId: record.deptId ?? null,
+            canOperate,
             created_at: record.created_at,
             updated_at: record.updated_at,
         };

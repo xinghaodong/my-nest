@@ -25,6 +25,7 @@ import { FormDesignModule } from './form-design/form-design.module';
 import { FundEstimateModule } from './fund-estimate/fund-estimate.module';
 import { AgentFlowModule } from './agent-flow/agent-flow.module';
 import { RedisModule } from './common/redis/redis.module';
+import { DataScopeModule } from './common/data-scope/data-scope.module';
 import { ReconstructionModule } from './reconstruction/reconstruction.module';
 import { LowcodeCrudModule } from './lowcode-crud/lowcode-crud.module';
 import { DictModule } from './systemSetting/dict/dict.module';
@@ -32,6 +33,7 @@ import { DictModule } from './systemSetting/dict/dict.module';
 @Module({
     imports: [
         RedisModule,
+        DataScopeModule,
         ConfigModule.forRoot({
             isGlobal: true, // 使 ConfigModule 在整个应用程序中可用
             envFilePath: `.env.${process.env.NODE_ENV || 'development'}`, // 自动加载对应环境的 .env 文件

@@ -1,4 +1,4 @@
-import { Injectable, HttpException, HttpStatus, Logger } from '@nestjs/common';
+import { Injectable, HttpException, HttpStatus, Logger, Optional } from '@nestjs/common';
 import { CreateInternaluserDto } from './dto/create-internaluser.dto';
 import { UpdateInternaluserDto } from './dto/update-internaluser.dto';
 import { InternalUser } from './entities/internaluser.entity';
@@ -13,6 +13,7 @@ import { plainToInstance } from 'class-transformer';
 import { BaseService } from '../common/services/base.service';
 import { PageResult } from '../common/dto/pagination-query.dto';
 import { QueryInternaluserDto } from './dto/query-internaluser.dto';
+import { DataScopeService } from '../common/data-scope/data-scope.service';
 
 @Injectable()
 export class InternalusersService extends BaseService<InternalUser> {
@@ -29,6 +30,8 @@ export class InternalusersService extends BaseService<InternalUser> {
         private readonly configService: ConfigService,
         // 注入组织服务
         private readonly orgManagementService: OrgManagementService, // 注入 OrgManagementService
+        @Optional()
+        private readonly dataScopeService?: DataScopeService,
     ) {
         super(usersRepository);
     }
@@ -187,6 +190,7 @@ export class InternalusersService extends BaseService<InternalUser> {
             // 保存更新后的用户数据
             // logger.warn('updateUserDto', JSON.stringify(existingUser));
             const result = await this.usersRepository.save(existingUser);
+            await this.dataScopeService?.invalidateUserCache(id);
             logger.warn('updateUserDto', result);
             return result;
         } catch (error) {
@@ -205,6 +209,7 @@ export class InternalusersService extends BaseService<InternalUser> {
         if (result.affected === 0) {
             throw new HttpException('没找到用户', 404);
         }
+        await this.dataScopeService?.invalidateUserCache(id);
     }
     // 用户详情数据
     async findOneAll(id: number): Promise<InternalUser> {

@@ -14,6 +14,17 @@ export class Role {
     @Column()
     states: number;
 
+    /**
+     * 数据权限范围:
+     * '1' 全部数据权限
+     * '2' 本部门及以下数据权限
+     * '3' 仅本部门数据权限
+     * '4' 仅本人数据权限 (安全默认)
+     * '5' 自定义部门数据权限 (预留)
+     */
+    @Column({ name: 'data_scope', length: 16, default: '4' })
+    dataScope: string;
+
     @CreateDateColumn({ type: 'timestamp' })
     created_at: Date;
 

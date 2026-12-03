@@ -1,21 +1,29 @@
-import { HttpException, HttpStatus, Injectable } from '@nestjs/common';
+import { HttpException, HttpStatus, Injectable, Optional } from '@nestjs/common';
 import { CreateOrgManagementDto } from './dto/create-org-management.dto';
 import { UpdateOrgManagementDto } from './dto/update-org-management.dto';
 import { OrgManagement } from './entities/org-management.entity';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Not, Repository } from 'typeorm';
+import { DataScopeService } from '../../common/data-scope/data-scope.service';
 
 @Injectable()
 export class OrgManagementService {
     @InjectRepository(OrgManagement)
     private orgManagementRepository: Repository<OrgManagement>;
 
+    constructor(
+        @Optional()
+        private readonly dataScopeService?: DataScopeService,
+    ) {}
+
     async create(createOrgManagementDto: CreateOrgManagementDto) {
         // 增加判断 如果是组织唯一编码重复了禁止添加
         if (await this.orgManagementRepository.findOne({ where: { orgcode: createOrgManagementDto.orgcode } })) {
             throw new HttpException('组织唯一编码重复', HttpStatus.BAD_REQUEST);
         }
-        return await this.orgManagementRepository.save(createOrgManagementDto);
+        const saved = await this.orgManagementRepository.save(createOrgManagementDto);
+        await this.dataScopeService?.invalidateAllCache();
+        return saved;
     }
 
     async findAll() {
@@ -81,6 +89,7 @@ export class OrgManagementService {
         const updated = Object.assign(obj, updateOrgManagementDto);
         // 保存更新后的用户数据
         const result = await this.orgManagementRepository.save(updated);
+        await this.dataScopeService?.invalidateAllCache();
         return result;
     }
 
@@ -91,6 +100,7 @@ export class OrgManagementService {
         if (result.affected === 0) {
             throw new HttpException('未找到组织', 404);
         }
+        await this.dataScopeService?.invalidateAllCache();
     }
 
     /**

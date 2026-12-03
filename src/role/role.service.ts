@@ -1,4 +1,4 @@
-import { Logger, BadRequestException, HttpException, HttpStatus, Injectable, NotFoundException } from '@nestjs/common';
+import { Logger, BadRequestException, HttpException, HttpStatus, Injectable, NotFoundException, Optional } from '@nestjs/common';
 import { CreateRoleDto } from './dto/create-role.dto';
 import { UpdateRoleDto } from './dto/update-role.dto';
 import { Role } from './entities/role.entity';
@@ -6,6 +6,7 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { In, Repository } from 'typeorm';
 import { Menu } from '../menus/entities/menu.entity';
 import { RedisService } from '../common/redis/redis.service';
+import { DataScopeService } from '../common/data-scope/data-scope.service';
 
 @Injectable()
 export class RoleService {
@@ -15,6 +16,8 @@ export class RoleService {
         @InjectRepository(Menu)
         private menuRepository: Repository<Menu>,
         private readonly redisService: RedisService,
+        @Optional()
+        private readonly dataScopeService?: DataScopeService,
     ) {}
     // 验证角色名称是否重复
     private async validateUniqueRoleName(name: string) {
@@ -81,6 +84,7 @@ export class RoleService {
 
         // 分配角色菜单后，淘汰所有角色的菜单树缓存，保证权限实时生效
         await this.redisService.delPattern('menus:*');
+        await this.dataScopeService?.invalidateAllCache();
 
         return savedRole;
     }
@@ -142,6 +146,7 @@ export class RoleService {
         const updatedUser = Object.assign(existingRole, updateRoleDto);
         // 保存更新后的用户数据
         const result = await this.usersRepository.save(updatedUser);
+        await this.dataScopeService?.invalidateAllCache();
         return result;
     }
 
