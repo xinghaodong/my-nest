@@ -90,15 +90,25 @@ export class InternalusersService extends BaseService<InternalUser> {
 
     /**
      * 分页多条件高级查询内部用户列表
-     * 基于 BaseService 通用引擎，支持账号/姓名/邮箱模糊检索、组织机构精确匹配、角色多选及时间区间筛选
+     * 基于 BaseService 通用引擎，支持账号/姓名/邮箱模糊检索、组织机构过滤（含可选下级子组织展开）、角色多选及时间区间筛选
      */
     async findAll(query: QueryInternaluserDto = new QueryInternaluserDto()): Promise<PageResult<InternalUser>> {
+        const { organid, includeChildren, ...restQuery } = query || ({} as QueryInternaluserDto);
+        let targetOrgIds: number[] | null = null;
+        if (organid !== undefined && organid !== null && `${organid}` !== '') {
+            const numericOrgId = Number(organid);
+            if (Number.isFinite(numericOrgId) && numericOrgId > 0) {
+                targetOrgIds = includeChildren
+                    ? await this.orgManagementService.collectDescendantOrgIds(numericOrgId)
+                    : [numericOrgId];
+            }
+        }
+
         return this.findPage(
-            query,
+            restQuery as QueryInternaluserDto,
             {
                 alias: 'user',
                 likeFields: ['username', 'name', 'email'],
-                exactFields: ['organid'],
                 inFields: {
                     'roles.id': 'roles',
                 },
@@ -108,7 +118,13 @@ export class InternalusersService extends BaseService<InternalUser> {
                 qb.leftJoin('user.avatar', 'avatar')
                     .addSelect(['avatar.id', 'avatar.filePath'])
                     .leftJoin('user.roles', 'roles')
-                    .addSelect(['roles.id', 'roles.name']);
+                    .addSelect(['roles.id', 'roles.name'])
+                    .leftJoin('user.organization', 'organization')
+                    .addSelect(['organization.organid', 'organization.organame', 'organization.orgType']);
+
+                if (targetOrgIds?.length) {
+                    qb.andWhere('user.organid IN (:...targetOrgIds)', { targetOrgIds });
+                }
             },
         );
     }

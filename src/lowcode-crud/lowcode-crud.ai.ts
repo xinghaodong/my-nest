@@ -14,6 +14,7 @@ import {
     VALID_TAG_TYPES,
     VALID_WIDGET_TYPES,
 } from './interfaces/field-metadata.interface';
+import { buildAiRuleTypesPromptGuide, normalizeRuleType } from './utils/field-rules.registry';
 
 const logger = new Logger('LowcodeCrudAi');
 
@@ -46,7 +47,9 @@ const SYSTEM_PROMPT = `你是一位资深企业级低代码平台架构师与数
       "width": 140,
       "group": "可选，分组名称（仅在分组卡片 card 或标签页 tabs 布局下填写）",
       "apiUrl": "可选，仅在关联系统接口时填写",
-      "defaultCurrentUser": false
+      "defaultCurrentUser": false,
+      "defaultCurrentOrg": false,
+      "ruleType": "none"
     }
   ],
   "tableConfig": {
@@ -78,9 +81,10 @@ const SYSTEM_PROMPT = `你是一位资深企业级低代码平台架构师与数
 7. key 必须唯一，匹配 ^[a-zA-Z][a-zA-Z0-9_]{0,63}$，严禁使用系统保留字: id, pageId, pageCode, created_at, updated_at, createdBy, data。
 8. searchable 为 true 的字段控制在 2~4 个高频检索字段（如关键名称、编码、状态、日期等）。
 9. 布尔/开关语义字段（表示“是否/开启关闭”等二元状态）必须使用 dataType: "boolean" 且 widgetType 必须为 "switch"（或 2 个选项的 "radio"），严禁使用 "checkbox"（"checkbox" 仅用于多选 array 字段）。
-10. 系统人员动态绑定（按语义判断，勿绑定固定字段名）：若字段在业务语义上需要自动带出或默认填充当前登录系统用户（且未要求静态选项），可配置 widgetType="select", dataType="string", defaultCurrentUser=true, apiUrl="/internalusers/getUserInfo"；若字段在业务语义上需要从系统全量用户中选择任意人员，可配置 widgetType="select", dataType="string", apiUrl="/internalusers/findAll"（无需编造静态 options）。
+10. 系统人员与组织动态绑定（按语义判断，勿绑定固定字段名）：若字段在业务语义上需要自动带出或默认填充当前登录系统用户（且未要求静态选项），可配置 widgetType="select", dataType="string", defaultCurrentUser=true, apiUrl="/internalusers/getUserInfo"；若字段在业务语义上需要从系统全量用户中选择任意人员，可配置 widgetType="select", dataType="string", apiUrl="/internalusers/findAll"；若字段在业务语义上表示“申请部门 / 所属组织 / 归属部门”（需关联系统真实组织架构），可配置 widgetType="cascader", dataType="number", defaultCurrentOrg=true（默认带入当前人部门时开启）或 false, apiUrl="/orgManagement"（无需编造静态 options）。
 11. 当 widgetType 为 select / radio / checkbox / cascader 且未配置 apiUrl 时，必须提供至少 1~2 个有效的 options（含 label、value），其中状态/分类等枚举类字段请为每个 option 配好 tagType（primary | success | warning | danger | info）并设置 "tag": true（cascader 无需开启 tag）。
-12. span 只能取 6、8、12、24；textarea / richtext / upload 建议 span=24 且 showInTable=false，其余常规字段 span=12。`;
+12. span 只能取 6、8、12、24；textarea / richtext / upload 建议 span=24 且 showInTable=false，其余常规字段 span=12。
+13. 文本格式校验（ruleType）：仅当 widgetType 为 "input" 且业务语义或用户需求明确要求格式限制（如手机号、固话、邮箱、身份证号、纯数字编码、金额小数、网址、统一社会信用代码）时，必须设置对应 ruleType；可用枚举值：${buildAiRuleTypesPromptGuide()}。未涉及格式限制时保持 "none" 或省略。`;
 
 /**
  * 校验单批 fieldsIr 字段定义的合法性，返回错误消息列表
@@ -222,6 +226,13 @@ export function normalizeFieldMetadata(raw: any): FieldMetadata {
     }
     if (raw.defaultCurrentUser !== undefined) {
         normalized.defaultCurrentUser = Boolean(raw.defaultCurrentUser);
+    }
+    if (raw.defaultCurrentOrg !== undefined) {
+        normalized.defaultCurrentOrg = Boolean(raw.defaultCurrentOrg);
+    }
+    const normalizedRuleType = normalizeRuleType(raw.ruleType);
+    if (normalizedRuleType && widgetType === 'input') {
+        normalized.ruleType = normalizedRuleType;
     }
     if (typeof raw.group === 'string' && raw.group.trim()) {
         normalized.group = raw.group.trim().slice(0, 40);
@@ -365,7 +376,7 @@ ${JSON.stringify(currentContext!.fieldsIr, null, 2)}
 
 增量修改规则（务必严格执行）：
 1. 保留未提及的既有字段：对于用户未要求修改的字段，保持其 key、label、widgetType、dataType、options 等配置稳定不变。
-2. 【例外与最高优先级】若用户的微调指令中显式指定或变更了某个字段的控件类型（widgetType）或需求约束（例如将既有字段改为“文本域 / textarea”、“富文本 / richtext”、“单选 / radio”、“开关 / switch”、“下拉 / select”等），必须以用户本次指令为准，强制覆盖该既有字段原有的 widgetType（并同步调整对应的 dataType、span、showInTable 等属性），严禁因“保留既有字段”而忽略用户的明确变更。
+2. 【例外与最高优先级】若用户的微调指令中显式指定或变更了某个字段的控件类型（widgetType）、格式校验（ruleType，例如“只能输入手机号 / 邮箱 / 身份证 / 金额”）或需求约束（例如将既有字段改为“文本域 / textarea”、“富文本 / richtext”、“单选 / radio”、“开关 / switch”、“下拉 / select”等），必须以用户本次指令为准，强制覆盖该既有字段原有的 widgetType 或 ruleType（并同步调整对应的 dataType、span、showInTable 等属性），严禁因“保留既有字段”而忽略用户的明确变更。
 3. 仅按用户要求新增、修改或删除对应字段，并输出完整的模块 JSON。`;
     } else {
         userPrompt = `请根据以下业务需求设计完整 CRUD 模块：\n「${prompt.trim()}」`;

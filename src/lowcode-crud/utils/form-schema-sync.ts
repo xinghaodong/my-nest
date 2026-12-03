@@ -210,11 +210,25 @@ export function syncFieldsIrFromFormSchema(
                     props.defaultCurrentUser !== undefined
                         ? Boolean(props.defaultCurrentUser)
                         : prev?.defaultCurrentUser,
+                defaultCurrentOrg:
+                    props.defaultCurrentOrg !== undefined
+                        ? Boolean(props.defaultCurrentOrg)
+                        : prev?.defaultCurrentOrg,
+                ruleType:
+                    typeof props.ruleType === 'string' && props.ruleType.trim()
+                        ? props.ruleType.trim()
+                        : prev?.ruleType,
                 group: ctx.group || prev?.group,
             };
 
             if (widgetType === 'date-picker' && props.type === 'datetime') {
                 mergedRaw.dataType = 'datetime';
+            } else if (
+                widgetType === 'cascader' &&
+                (mergedRaw.defaultCurrentOrg || String(mergedRaw.apiUrl || '').includes('/orgManagement')) &&
+                props.props?.emitPath === false
+            ) {
+                mergedRaw.dataType = 'number';
             }
 
             collected.push(normalizeFieldMetadata(mergedRaw));

@@ -1,4 +1,4 @@
-import { BadRequestException, HttpException, Injectable } from '@nestjs/common';
+import { BadRequestException, HttpException, Injectable, Optional } from '@nestjs/common';
 import { CreateLogicFlowDto } from './dto/create-logic-flow.dto';
 import { UpdateLogicFlowDto } from './dto/update-logic-flow.dto';
 import { InjectRepository } from '@nestjs/typeorm';
@@ -10,6 +10,11 @@ import { InternalusersService } from '../internalusers/internalusers.service';
 import { AgentFlowService } from '../agent-flow/agent-flow.service';
 import { extractAllAttachmentFiles } from '../common/utils/form-attachment.util';
 import { SafeConditionEvaluator } from '../common/utils/safe-condition-evaluator.util';
+import {
+    extractApproverRuleFromNode,
+    LogicFlowApproverResolver,
+    validateApproverRuleForNode,
+} from './logic-flow-approver.resolver';
 /**
  * 流程流转执行结果（严格类型定义，杜绝模糊 null 歧义与文本猜测）
  */
@@ -34,6 +39,8 @@ export class LogicFlowService {
         private instanceRepo: Repository<ApprovalInstance>,
         private readonly internalusersService: InternalusersService,
         private readonly agentFlowService: AgentFlowService,
+        @Optional()
+        private readonly approverResolver?: LogicFlowApproverResolver,
     ) {}
 
     async create(createLogicFlowDto: CreateLogicFlowDto): Promise<LogicFlow> {
@@ -64,20 +71,7 @@ export class LogicFlowService {
             throw new BadRequestException('流程图错误：必须包含一个“结束节点”(end-node)');
         }
 
-        // 节点人员配置校验：rect 必须有审批人 (支持单人 assignee 或多人 assignees)，ai-agent 必须有人机协同特批人 (HITL)
-        for (let index = 0; index < nodes.length; index++) {
-            const element = nodes[index];
-            const nodeTitle = getNodeText(element) || element.id;
-            if (element.type === 'rect') {
-                const hasAssignee = element.properties?.assignee || (Array.isArray(element.properties?.assignees) && element.properties.assignees.length > 0);
-                if (!hasAssignee) {
-                    throw new BadRequestException(`流程图错误，审批节点 [${nodeTitle}] 未配置审批人`);
-                }
-            }
-            if (element.type === 'ai-agent' && !element.properties?.specialApproverId) {
-                throw new BadRequestException(`流程图错误，AI智能审查节点 [${nodeTitle}] 必须配置人机协同特批人(HITL)`);
-            }
-        }
+        // 节点人员配置校验已统一收口到 validateWorkflow -> validateApproverRuleForNode
 
         // 自动规范化节点数组顺序：将“开始节点”置于首位，将“结束节点”置于末尾
         const startNode = nodes.splice(startNodeIndex, 1)[0];
@@ -213,14 +207,24 @@ export class LogicFlowService {
                             nodeStatus = instance.status === '0' ? '0' : '1';
                         }
 
-                        // 🌟 核心增强：关联查询人机协同特批人 (HITL) 姓名
-                        let specialApproverName = node.properties?.specialApproverName || null;
-                        const specialApproverId = Number(node.properties?.specialApproverId);
+                        // 🌟 核心增强：关联查询人机协同特批人 (HITL) 姓名（优先使用运行时动态解析出的特批人列表）
+                        const resolvedSpecialList = Array.isArray(instance.formData?._resolvedSpecialApprovers?.[node.id])
+                            ? instance.formData._resolvedSpecialApprovers[node.id]
+                            : [];
+                        let specialApproverName =
+                            resolvedSpecialList.length > 0
+                                ? resolvedSpecialList.map((u: any) => u.name).join(', ')
+                                : node.properties?.specialApproverName || null;
+                        const specialApproverId =
+                            Number(resolvedSpecialList[0]?.id) || Number(node.properties?.specialApproverId) || 0;
                         if (specialApproverId && !specialApproverName) {
                             const approverUser = await this.internalusersService.findUserSimple(specialApproverId);
                             if (approverUser) {
                                 specialApproverName = approverUser.name || approverUser.username;
                             }
+                        }
+                        if (!specialApproverName && node.properties?.specialAssigneeLabel) {
+                            specialApproverName = node.properties.specialAssigneeLabel;
                         }
 
                         return {
@@ -298,7 +302,15 @@ export class LogicFlowService {
                         }
                     }
 
-                    let assigneeName = history?.userName || node.properties?.assigneeName || null;
+                    let assigneeName = history?.userName || null;
+                    if (!assigneeName) {
+                        const rectRule = node.type === 'rect' ? extractApproverRuleFromNode(node) : null;
+                        if (rectRule && rectRule.assigneeType !== 'user') {
+                            assigneeName = node.properties?.assigneeLabel || node.properties?.assigneeName || '动态审批人';
+                        } else if (node.properties?.assigneeName) {
+                            assigneeName = node.properties.assigneeName;
+                        }
+                    }
                     if (!assigneeName) {
                         const assignees = node.properties?.assignees;
                         if (Array.isArray(assignees) && assignees.length > 0) {
@@ -509,33 +521,17 @@ export class LogicFlowService {
                     instance.id,
                 );
 
-                instance.status = stepResult.status;
-                instance.currentNodeId = stepResult.currentNodeId;
-                instance.currentApproverId = stepResult.currentApproverId;
-                instance.currentApprovers = stepResult.currentApprovers || null;
-                instance.approvalMode = stepResult.approvalMode || 'or';
-
-                if (stepResult.isCompleted) {
-                    const endNode = (graphData.nodes || []).find((n: any) => n.type === 'end-node');
-                    instance.approvalHistory.push({
-                        nodeId: endNode?.id || 'end',
-                        title: '流程结束',
-                        userName: '流程引擎',
-                        status: stepResult.status,
-                        comment: stepResult.finishReason || (stepResult.status === '2' ? '所有节点审批通过，流程完结' : '流程流转结束，予以驳回'),
-                        approvedAt: this.formatDate(new Date()),
-                    });
-                }
-
-                // 显式重新赋值，确保 TypeORM 能够识别到 JSON 字段的变更并更新到数据库
-                instance.formData = { ...instance.formData };
-                instance.approvalHistory = [...instance.approvalHistory];
+                this.applyStepResultToInstance(instance, stepResult, graphData?.nodes || []);
 
                 // 将 AI 审查后的表单数据、审查报告历史、当前节点及状态更新入库
                 await this.instanceRepo.save(instance);
                 console.log(`✅ [流程引擎] 实例 #${instance.id} 后台异步流转完成，当前状态: ${instance.status} (${stepResult.isCompleted ? (instance.status === '2' ? '自动通过完结' : '自动驳回完结') : `已流转至审批人 ID: ${instance.currentApproverId}`})`);
             } catch (asyncErr) {
                 console.error(`❌ [流程引擎] 实例 #${instance.id} 后台异步流转发生异常:`, asyncErr);
+                instance.status = '3';
+                instance.currentNodeId = null;
+                instance.currentApproverId = null;
+                instance.currentApprovers = null;
                 instance.approvalHistory.push({
                     nodeId: 'system_error',
                     title: '系统流转异常',
@@ -544,6 +540,7 @@ export class LogicFlowService {
                     comment: `流程后台异步执行异常: ${asyncErr.message}`,
                     approvedAt: this.formatDate(new Date()),
                 });
+                instance.approvalHistory = [...instance.approvalHistory];
                 await this.instanceRepo.save(instance);
             }
         });
@@ -743,22 +740,8 @@ export class LogicFlowService {
                     const stepResult = await this.traverseToNextApprovalNode(graphData, currentNodeId, instance.formData, instance.approvalHistory, instance.id);
                     console.log('找到下一个流转步骤:', stepResult);
 
-                    instance.status = stepResult.status;
-                    instance.currentNodeId = stepResult.currentNodeId;
-                    instance.currentApproverId = stepResult.currentApproverId;
-                    instance.currentApprovers = stepResult.currentApprovers || null;
-                    instance.approvalMode = stepResult.approvalMode || 'or';
-
+                    this.applyStepResultToInstance(instance, stepResult, nodes);
                     if (stepResult.isCompleted) {
-                        const endNode = nodes.find(n => n.type === 'end-node');
-                        instance.approvalHistory.push({
-                            nodeId: endNode?.id || 'end',
-                            title: '流程结束',
-                            userName: '流程引擎',
-                            status: stepResult.status,
-                            comment: stepResult.finishReason || (stepResult.status === '2' ? '流程审批结束，全部通过' : '后续流程流转结束，予以驳回'),
-                            approvedAt: this.formatDate(new Date()),
-                        });
                         console.log(`流程结束，状态: ${stepResult.status === '2' ? '通过' : '驳回'}`);
                     }
                 } catch (error: any) {
@@ -820,38 +803,61 @@ export class LogicFlowService {
         }
 
         if (targetNode.type === 'rect') {
-            const rawAssignees = targetNode.properties?.assignees || targetNode.properties?.assignee;
-            let assigneeList: number[] = [];
-            if (Array.isArray(rawAssignees)) {
-                assigneeList = rawAssignees.map(id => Number(id)).filter(id => !isNaN(id) && id > 0);
-            } else if (rawAssignees && Number(rawAssignees) > 0) {
-                assigneeList = [Number(rawAssignees)];
+            const rectRule = extractApproverRuleFromNode(targetNode);
+            const applicantId = Number(formData?.applicantId || formData?.userId || 0);
+
+            let resolvedUsers: Array<{ id: number; name: string }> = [];
+            if (this.approverResolver) {
+                const resolved = await this.approverResolver.resolveNodeApprovers(targetNode, {
+                    applicantId,
+                    formData: formData || {},
+                });
+                if (resolved.skipped) {
+                    approvalHistory?.push({
+                        nodeId: targetNode.id,
+                        title: targetNode.text?.value || '审批节点',
+                        userName: '流程引擎',
+                        status: '2',
+                        comment: resolved.skipReason || '未匹配到审批人，节点自动跳过',
+                        approvedAt: this.formatDate(new Date()),
+                    });
+                    return await this.traverseToNextApprovalNode(
+                        graphData,
+                        targetNode.id,
+                        formData,
+                        approvalHistory,
+                        instanceId,
+                    );
+                }
+                resolvedUsers = resolved.users;
+            } else {
+                resolvedUsers = await Promise.all(
+                    rectRule.assignees.map(async uid => {
+                        const u = await this.internalusersService.findUserSimple(uid);
+                        return { id: uid, name: u?.name || `用户${uid}` };
+                    }),
+                );
             }
 
-            if (assigneeList.length === 0) {
-                throw new BadRequestException(`审批节点 ${targetNode.text?.value || targetNode.id} 未配置有效审批人`);
+            if (resolvedUsers.length === 0) {
+                throw new BadRequestException(
+                    `审批节点【${targetNode.text?.value || targetNode.id}】未匹配到有效审批人，请检查组织负责人/角色或兜底人配置`,
+                );
             }
 
-            const approvalMode = targetNode.properties?.approvalMode || 'or';
-
-            // 批量查询审批人姓名
-            const approversInfo = await Promise.all(
-                assigneeList.map(async uid => {
-                    const u = await this.internalusersService.findUserSimple(uid);
-                    return {
-                        userId: uid,
-                        userName: u?.name || `用户${uid}`,
-                        status: 'pending', // 待审批
-                    };
-                })
-            );
+            const approvalMode = rectRule.approvalMode || 'or';
+            const approversInfo = resolvedUsers.map(u => ({
+                userId: u.id,
+                userName: u.name || `用户${u.id}`,
+                status: 'pending', // 待审批
+            }));
 
             // 直接返回当前审批节点，流程挂起等待人工审批
             return {
                 isCompleted: false,
                 status: '1',
                 currentNodeId: targetNode.id,
-                currentApproverId: assigneeList[0], // 首位审批人作为主待办兼容
+                currentApproverId: resolvedUsers[0].id, // 首位审批人作为主待办兼容
                 currentApprovers: approversInfo,
                 approvalMode,
             };
@@ -958,16 +964,49 @@ export class LogicFlowService {
             }
 
             if (auditResult.isSuspended) {
-                const specialApproverId = Number(targetNode.properties?.specialApproverId);
-                if (!specialApproverId) {
-                    throw new BadRequestException(`AI审查节点【${targetNode.text?.value || targetNode.id}】未配置人机协同特批人(HITL)`);
+                const hitlRule = extractApproverRuleFromNode(targetNode);
+                const applicantId = Number(formData?.applicantId || formData?.userId || 0);
+                let resolvedSpecialUsers: Array<{ id: number; name: string }> = [];
+
+                if (this.approverResolver) {
+                    const resolved = await this.approverResolver.resolveNodeApprovers(targetNode, {
+                        applicantId,
+                        formData: formData || {},
+                    });
+                    resolvedSpecialUsers = resolved.users;
+                } else if (hitlRule.assignees.length > 0) {
+                    resolvedSpecialUsers = await Promise.all(
+                        hitlRule.assignees.map(async uid => {
+                            const u = await this.internalusersService.findUserSimple(uid);
+                            return { id: uid, name: u?.name || `用户${uid}` };
+                        }),
+                    );
                 }
-                console.log(`⏸️ [流程引擎] AI节点 [${targetNode.text?.value || targetNode.id}] 触发人机协同挂起，等待特批人 [#${specialApproverId}] 审批`);
+
+                if (resolvedSpecialUsers.length === 0) {
+                    throw new BadRequestException(
+                        `AI审查节点【${targetNode.text?.value || targetNode.id}】未匹配到有效人机协同特批人(HITL)`,
+                    );
+                }
+
+                const specialApproverId = resolvedSpecialUsers[0].id;
+                const specialApproversInfo = resolvedSpecialUsers.map(u => ({
+                    userId: u.id,
+                    userName: u.name || `用户${u.id}`,
+                    status: 'pending',
+                }));
+                console.log(
+                    `⏸️ [流程引擎] AI节点 [${targetNode.text?.value || targetNode.id}] 触发人机协同挂起，等待特批人 [${resolvedSpecialUsers.map(u => `${u.name}(#${u.id})`).join(', ')}] 审批`,
+                );
 
                 formData._isSuspended = true;
                 formData._suspendedNodeId = targetNode.id;
                 formData._suspendedAgentRole = agentRole;
                 formData._suspendedSuspendInfo = auditResult.suspendInfo;
+                formData._resolvedSpecialApprovers = {
+                    ...(formData._resolvedSpecialApprovers || {}),
+                    [targetNode.id]: resolvedSpecialUsers,
+                };
 
                 if (approvalHistory) {
                     approvalHistory.push({
@@ -985,12 +1024,14 @@ export class LogicFlowService {
                     });
                 }
 
-                // 挂起中断，不再向下递归，返回当前节点与特批人
+                // 挂起中断，不再向下递归，返回当前节点与特批人列表（多人支持或签抢办/会签）
                 return {
                     isCompleted: false,
                     status: '1',
                     currentNodeId: targetNode.id,
                     currentApproverId: specialApproverId,
+                    currentApprovers: specialApproversInfo,
+                    approvalMode: hitlRule.approvalMode || 'or',
                     finishReason: auditResult.summary,
                 };
             }
@@ -1232,21 +1273,49 @@ export class LogicFlowService {
             }
         }
 
-        // 🌟 节点人员配置强校验
+        // 🌟 节点人员配置强校验（统一支持指定成员、部门负责人、角色、表单字段及 HITL 特批人）
         for (const node of nodes) {
-            const nodeTitle = (typeof node?.text === 'string' ? node.text : node?.text?.value) || node.id;
-            if (node.type === 'rect') {
-                const hasAssignee = node.properties?.assignee || (Array.isArray(node.properties?.assignees) && node.properties.assignees.length > 0);
-                if (!hasAssignee) {
-                    errors.push(`审批节点【${nodeTitle}】未配置审批人`);
+            if (node.type === 'rect' || node.type === 'ai-agent') {
+                const errMsg = validateApproverRuleForNode(node);
+                if (errMsg) {
+                    errors.push(errMsg);
                 }
-            }
-            if (node.type === 'ai-agent' && !node.properties?.specialApproverId) {
-                errors.push(`AI智能审查节点【${nodeTitle}】必须配置人机协同特批人(HITL)`);
             }
         }
 
         return errors;
+    }
+
+    /**
+     * 将流程流转结果统一同步到审批实例（供发起、审批推进与特批恢复共用）
+     */
+    private applyStepResultToInstance(
+        instance: ApprovalInstance,
+        stepResult: FlowStepResult,
+        nodes: any[] = [],
+    ): void {
+        instance.status = stepResult.status;
+        instance.currentNodeId = stepResult.currentNodeId;
+        instance.currentApproverId = stepResult.currentApproverId;
+        instance.currentApprovers = stepResult.currentApprovers || null;
+        instance.approvalMode = stepResult.approvalMode || 'or';
+
+        if (stepResult.isCompleted) {
+            const endNode = nodes.find((n: any) => n.type === 'end-node');
+            instance.approvalHistory.push({
+                nodeId: endNode?.id || 'end',
+                title: '流程结束',
+                userName: '流程引擎',
+                status: stepResult.status,
+                comment:
+                    stepResult.finishReason ||
+                    (stepResult.status === '2' ? '所有节点审批通过，流程完结' : '流程流转结束，予以驳回'),
+                approvedAt: this.formatDate(new Date()),
+            });
+        }
+
+        instance.formData = { ...(instance.formData || {}) };
+        instance.approvalHistory = [...(instance.approvalHistory || [])];
     }
 
     // 格式化时间为 YYYY-MM-DD HH:mm:ss
@@ -1381,6 +1450,7 @@ export class LogicFlowService {
             instance.status = '3';
             instance.currentNodeId = null;
             instance.currentApproverId = null;
+            instance.currentApprovers = null;
             console.log(`❌ [流程引擎] 实例 #${instanceId} 经特批人驳回，流程结束`);
             return await this.instanceRepo.save(instance);
         }
@@ -1392,6 +1462,7 @@ export class LogicFlowService {
             instance.status = '2';
             instance.currentNodeId = null;
             instance.currentApproverId = null;
+            instance.currentApprovers = null;
             const endNode = nodes.find(n => n.type === 'end-node');
             instance.approvalHistory.push({
                 nodeId: endNode?.id || 'end',
@@ -1413,6 +1484,7 @@ export class LogicFlowService {
         instance.status = '0';
         instance.currentNodeId = nextNode.id;
         instance.currentApproverId = null;
+        instance.currentApprovers = null;
         instance.formData = { ...instance.formData };
         instance.approvalHistory = [...instance.approvalHistory];
         const savedInstance = await this.instanceRepo.save(instance);
@@ -1428,27 +1500,15 @@ export class LogicFlowService {
                     savedInstance.id,
                 );
 
-                savedInstance.status = stepResult.status;
-                savedInstance.currentNodeId = stepResult.currentNodeId;
-                savedInstance.currentApproverId = stepResult.currentApproverId;
-
-                if (stepResult.isCompleted) {
-                    const endNode = nodes.find(n => n.type === 'end-node');
-                    savedInstance.approvalHistory.push({
-                        nodeId: endNode?.id || 'end',
-                        title: '流程结束',
-                        userName: '流程引擎',
-                        status: stepResult.status,
-                        comment: stepResult.finishReason || (stepResult.status === '2' ? '特批放行且后续所有节点审批通过，流程完结' : '特批后续流程流转结束，予以驳回'),
-                        approvedAt: this.formatDate(new Date()),
-                    });
-                }
-                savedInstance.formData = { ...savedInstance.formData };
-                savedInstance.approvalHistory = [...savedInstance.approvalHistory];
+                this.applyStepResultToInstance(savedInstance, stepResult, nodes);
                 await this.instanceRepo.save(savedInstance);
                 console.log(`✅ [流程引擎] 实例 #${instanceId} 特批下游异步流转完成，当前状态: ${savedInstance.status} (${stepResult.isCompleted ? (savedInstance.status === '2' ? '自动通过完结' : '自动驳回完结') : `已流转至审批人 ID: ${savedInstance.currentApproverId}`})`);
             } catch (asyncErr: any) {
                 console.error(`❌ [流程引擎] 实例 #${instanceId} 特批下游异步流转发生异常:`, asyncErr);
+                savedInstance.status = '3';
+                savedInstance.currentNodeId = null;
+                savedInstance.currentApproverId = null;
+                savedInstance.currentApprovers = null;
                 savedInstance.approvalHistory.push({
                     nodeId: 'system_error',
                     title: '系统流转异常',
@@ -1457,6 +1517,7 @@ export class LogicFlowService {
                     comment: `特批下游异步流转异常: ${asyncErr.message}`,
                     approvedAt: this.formatDate(new Date()),
                 });
+                savedInstance.approvalHistory = [...savedInstance.approvalHistory];
                 await this.instanceRepo.save(savedInstance);
             }
         });

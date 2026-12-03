@@ -41,6 +41,8 @@ export interface FieldMetadata {
     apiUrl?: string;
     dictCode?: string;
     defaultCurrentUser?: boolean;
+    defaultCurrentOrg?: boolean;
+    ruleType?: string;
     group?: string;
 }
 

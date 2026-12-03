@@ -1,4 +1,4 @@
-import { IsOptional, IsString, IsArray } from 'class-validator';
+import { IsOptional, IsString, IsArray, IsBoolean } from 'class-validator';
 import { Type, Transform } from 'class-transformer';
 import { PaginationQueryDto } from '../../common/dto/pagination-query.dto';
 
@@ -22,10 +22,19 @@ export class QueryInternaluserDto extends PaginationQueryDto {
     @IsString()
     email?: string;
 
-    /** 所属机构 ID 精确匹配 */
+    /** 所属机构 ID 匹配 */
     @IsOptional()
     @Type(() => Number)
     organid?: number;
+
+    /** 是否包含所有下级组织成员（仅在传入 organid 时生效，使用 raw obj 规避隐式 Boolean('false')=true 陷阱） */
+    @IsOptional()
+    @Transform(({ obj, key }) => {
+        const raw = obj?.[key];
+        return raw === true || raw === 'true' || raw === '1' || raw === 1;
+    })
+    @IsBoolean()
+    includeChildren?: boolean;
 
     /** 角色筛选 (统一契约：roles，支持数字数组或逗号分隔) */
     @IsOptional()

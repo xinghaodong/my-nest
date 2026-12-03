@@ -37,6 +37,10 @@ export class OrgManagement {
     @Column({ nullable: true, default: 'dept', length: 32 })
     orgType: string;
 
+    // 部门负责人 / 主管用户 ID（用于组织视图展示及后续审批流按部门主管动态寻址）
+    @Column({ name: 'leader_user_id', nullable: true })
+    leaderUserId: number | null;
+
     @OneToMany(() => InternalUser, user => user.organization) // 一对多关系
     employees: InternalUser[]; // 组织的员工列表
 }

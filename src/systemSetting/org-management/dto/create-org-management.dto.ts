@@ -1,5 +1,5 @@
 import { Transform } from 'class-transformer';
-import { IsNotEmpty, IsOptional, IsString, ValidateIf } from 'class-validator';
+import { IsInt, IsNotEmpty, IsOptional, IsString, ValidateIf } from 'class-validator';
 
 export class CreateOrgManagementDto {
     organid: number;
@@ -33,4 +33,14 @@ export class CreateOrgManagementDto {
     @IsOptional()
     @IsString()
     orgType?: string;
+
+    @IsOptional()
+    @Transform(({ value }) => {
+        if (value === '' || value === 0 || value === '0' || value === null || value === undefined) return null;
+        const num = Number(value);
+        return Number.isFinite(num) && num > 0 ? num : null;
+    })
+    @ValidateIf(obj => obj.leaderUserId !== null && obj.leaderUserId !== undefined)
+    @IsInt({ message: '部门负责人ID必须为整数' })
+    leaderUserId?: number | null;
 }

@@ -34,6 +34,7 @@ import {
 } from './interfaces/field-metadata.interface';
 import { generateCrudSchemaWithAi, IncrementalCrudContext, normalizeFieldMetadata, validateFieldsIr } from './lowcode-crud.ai';
 import { inferLayoutModeFromSchema, syncFieldsIrFromFormSchema } from './utils/form-schema-sync';
+import { getFieldRulePreset } from './utils/field-rules.registry';
 import { MenusService } from '../menus/menus.service';
 import { Menu } from '../menus/entities/menu.entity';
 import { FormDesign } from '../form-design/entities/form-design.entity';
@@ -774,9 +775,27 @@ export class LowcodeCrudService implements OnModuleInit {
                 const subConds: string[] = [];
                 const subParams: Record<string, any> = { [pathParam]: jsonPath };
                 arrVal.forEach((item, subIdx) => {
-                    const itemParam = `${valParam}_${subIdx}`;
-                    subParams[itemParam] = JSON.stringify(item);
-                    subConds.push(`JSON_CONTAINS(record.data, :${itemParam}, :${pathParam})`);
+                    const strTrimmed = typeof item === 'string' ? item.trim() : '';
+                    const numericVal =
+                        typeof item === 'number'
+                            ? item
+                            : strTrimmed !== '' && /^-?\d+(\.\d+)?$/.test(strTrimmed)
+                              ? Number(strTrimmed)
+                              : NaN;
+
+                    if (Number.isFinite(numericVal)) {
+                        const numParam = `${valParam}_${subIdx}_num`;
+                        const strParam = `${valParam}_${subIdx}_str`;
+                        subParams[numParam] = JSON.stringify(numericVal);
+                        subParams[strParam] = JSON.stringify(String(item));
+                        subConds.push(
+                            `(JSON_CONTAINS(record.data, :${numParam}, :${pathParam}) OR JSON_CONTAINS(record.data, :${strParam}, :${pathParam}))`,
+                        );
+                    } else {
+                        const itemParam = `${valParam}_${subIdx}`;
+                        subParams[itemParam] = JSON.stringify(item);
+                        subConds.push(`JSON_CONTAINS(record.data, :${itemParam}, :${pathParam})`);
+                    }
                 });
                 if (subConds.length > 0) {
                     const joinOp = field.widgetType === 'cascader' ? ' AND ' : ' OR ';
@@ -1190,6 +1209,13 @@ export class LowcodeCrudService implements OnModuleInit {
                 }
             }
 
+            if (value !== undefined && value !== null && value !== '') {
+                const preset = getFieldRulePreset(field.ruleType);
+                if (preset && !preset.regex.test(String(value).trim())) {
+                    throw new BadRequestException(`${field.label || key}${preset.message}`);
+                }
+            }
+
             if (value !== undefined) {
                 sanitized[key] = this.coerceFieldValue(field, value);
             }
@@ -1210,6 +1236,13 @@ export class LowcodeCrudService implements OnModuleInit {
             if (value === 'true' || value === 1 || value === '1') return true;
             if (value === 'false' || value === 0 || value === '0') return false;
             return Boolean(value);
+        }
+        if (
+            field.widgetType === 'cascader' &&
+            (field.defaultCurrentOrg || String(field.apiUrl || '').includes('/orgManagement'))
+        ) {
+            if (value === '') return null;
+            return Array.isArray(value) ? (value[value.length - 1] ?? null) : value;
         }
         if (field.widgetType === 'checkbox' || field.widgetType === 'cascader' || field.dataType === 'array') {
             if (value === '') return [];

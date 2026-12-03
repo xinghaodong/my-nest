@@ -1,6 +1,7 @@
 import { BadRequestException, Body, Controller, Get, Post, Query, Req, Res } from '@nestjs/common';
 import { Request, Response } from 'express';
 import { LowcodeCrudService, SseEventCallback } from './lowcode-crud.service';
+import { getClientRulePresets } from './utils/field-rules.registry';
 import {
     BatchDeleteRecordDto,
     ConvertFormDesignDto,
@@ -20,6 +21,14 @@ import {
 @Controller('lowcode-crud')
 export class LowcodeCrudController {
     constructor(private readonly lowcodeCrudService: LowcodeCrudService) {}
+
+    /**
+     * 获取低代码统一内置格式校验规则预设（供表单设计器与 AI 工厂同步消费）
+     */
+    @Get('rule-presets')
+    getRulePresets() {
+        return getClientRulePresets();
+    }
 
     /**
      * AI 一句话生成完整 CRUD IR（非流式）

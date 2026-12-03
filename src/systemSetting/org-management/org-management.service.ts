@@ -3,7 +3,7 @@ import { CreateOrgManagementDto } from './dto/create-org-management.dto';
 import { UpdateOrgManagementDto } from './dto/update-org-management.dto';
 import { OrgManagement } from './entities/org-management.entity';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Not, Repository } from 'typeorm';
+import { In, Not, Repository } from 'typeorm';
 import { DataScopeService } from '../../common/data-scope/data-scope.service';
 
 @Injectable()
@@ -26,31 +26,92 @@ export class OrgManagementService {
         return saved;
     }
 
+    /**
+     * 批量为组织节点挂载部门负责人摘要信息（id / name / username），避免模块循环依赖与 N+1 查询
+     */
+    private async attachLeaderUsers(orgs: OrgManagement[]): Promise<void> {
+        const leaderIds = Array.from(
+            new Set(orgs.map(item => Number(item.leaderUserId)).filter(id => Number.isFinite(id) && id > 0)),
+        );
+        if (!leaderIds.length) {
+            orgs.forEach(item => {
+                (item as any).leaderUser = null;
+            });
+            return;
+        }
+        const userRepo = this.orgManagementRepository.manager.getRepository('InternalUser');
+        const leaders = await userRepo
+            .createQueryBuilder('u')
+            .select(['u.id', 'u.name', 'u.username'])
+            .where('u.id IN (:...leaderIds)', { leaderIds })
+            .getMany();
+        const leaderMap = new Map<number, { id: number; name: string; username: string }>();
+        leaders.forEach((u: any) => {
+            leaderMap.set(Number(u.id), { id: Number(u.id), name: u.name, username: u.username });
+        });
+        orgs.forEach(item => {
+            const lid = Number(item.leaderUserId);
+            (item as any).leaderUser = Number.isFinite(lid) && lid > 0 ? leaderMap.get(lid) || null : null;
+        });
+    }
+
+    /**
+     * 收集指定组织及其所有下级子孙组织的 organid 列表（含自身）
+     */
+    async collectDescendantOrgIds(rootOrgId: number): Promise<number[]> {
+        const numericRoot = Number(rootOrgId);
+        if (!Number.isFinite(numericRoot) || numericRoot <= 0) {
+            return [];
+        }
+        const allOrgs = await this.orgManagementRepository.find({ select: ['organid', 'parentId'] });
+        const childrenMap = new Map<number, number[]>();
+        for (const org of allOrgs) {
+            const pid = Number(org.parentId);
+            if (Number.isFinite(pid) && pid > 0) {
+                const list = childrenMap.get(pid) || [];
+                list.push(org.organid);
+                childrenMap.set(pid, list);
+            }
+        }
+        const visited = new Set<number>([numericRoot]);
+        const queue: number[] = [numericRoot];
+        while (queue.length > 0) {
+            const cur = queue.shift()!;
+            for (const childId of childrenMap.get(cur) || []) {
+                if (!visited.has(childId)) {
+                    visited.add(childId);
+                    queue.push(childId);
+                }
+            }
+        }
+        return Array.from(visited);
+    }
+
     async findAll() {
-        let menus = await this.orgManagementRepository.find();
+        const menus = await this.orgManagementRepository.find({ order: { organid: 'ASC' } });
+        await this.attachLeaderUsers(menus);
         const result = [];
         menus.forEach(menu => {
-            if (menu.parentId === null) {
+            if (menu.parentId === null || menu.parentId === undefined) {
                 result.push(menu);
             } else {
-                // 如果有父菜单，找到它并将当前菜单添加到父组织的 children 数组中
+                // 如果有父组织，找到它并将当前组织添加到父组织的 children 数组中
                 const parent = menus.find(m => m.organid === menu.parentId);
                 if (parent) {
                     if (!parent.children) {
                         parent.children = [];
                     }
                     parent.children.push(menu);
+                } else {
+                    result.push(menu);
                 }
             }
         });
         return result;
-
-        // return await this.orgManagementRepository.find();
     }
 
     // 详情
     async findOneById(organid: number): Promise<OrgManagement> {
-        // return await this.orgManagementRepository.findOneBy({ organid });
         // 查询组织信息并且同时加载员工列表
         const organization = await this.orgManagementRepository.findOne({
             where: { organid },
@@ -60,6 +121,7 @@ export class OrgManagementService {
         if (!organization) {
             throw new HttpException('没有找到该组织', 404);
         }
+        await this.attachLeaderUsers([organization]);
         // 返回组织信息及其员工列表
         return organization;
     }
@@ -73,12 +135,21 @@ export class OrgManagementService {
         if (!obj) {
             throw new HttpException('不存在', 404);
         }
-        const existingOrg = await this.orgManagementRepository.findOne({
-            where: {
-                orgcode: updateOrgManagementDto.orgcode,
-                organid: Not(organid),
-            },
-        });
+        if (
+            updateOrgManagementDto.parentId !== undefined &&
+            updateOrgManagementDto.parentId !== null &&
+            Number(updateOrgManagementDto.parentId) === Number(organid)
+        ) {
+            throw new HttpException('上级组织不能选择当前组织自身', HttpStatus.BAD_REQUEST);
+        }
+        if (updateOrgManagementDto.orgcode) {
+            await this.orgManagementRepository.findOne({
+                where: {
+                    orgcode: updateOrgManagementDto.orgcode,
+                    organid: Not(organid),
+                },
+            });
+        }
         // 删除updateOrgManagementDto 的 organid
         delete updateOrgManagementDto.organid;
 
