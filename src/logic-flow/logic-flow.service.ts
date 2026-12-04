@@ -15,6 +15,7 @@ import {
     LogicFlowApproverResolver,
     validateApproverRuleForNode,
 } from './logic-flow-approver.resolver';
+import { NotificationService } from '../notification/notification.service';
 /**
  * 流程流转执行结果（严格类型定义，杜绝模糊 null 歧义与文本猜测）
  */
@@ -41,6 +42,8 @@ export class LogicFlowService {
         private readonly agentFlowService: AgentFlowService,
         @Optional()
         private readonly approverResolver?: LogicFlowApproverResolver,
+        @Optional()
+        private readonly notificationService?: NotificationService,
     ) {}
 
     async create(createLogicFlowDto: CreateLogicFlowDto): Promise<LogicFlow> {
@@ -373,6 +376,8 @@ export class LogicFlowService {
 
         return {
             instanceId: instance.id,
+            formId: instance.formId,
+            workflowId: instance.workflowId,
             title: instance.title,
             status: instance.status,
             currentNodeId: instance.currentNodeId,
@@ -525,6 +530,7 @@ export class LogicFlowService {
 
                 // 将 AI 审查后的表单数据、审查报告历史、当前节点及状态更新入库
                 await this.instanceRepo.save(instance);
+                await this.dispatchInstanceNotifications(instance, stepResult);
                 console.log(`✅ [流程引擎] 实例 #${instance.id} 后台异步流转完成，当前状态: ${instance.status} (${stepResult.isCompleted ? (instance.status === '2' ? '自动通过完结' : '自动驳回完结') : `已流转至审批人 ID: ${instance.currentApproverId}`})`);
             } catch (asyncErr) {
                 console.error(`❌ [流程引擎] 实例 #${instance.id} 后台异步流转发生异常:`, asyncErr);
@@ -755,7 +761,29 @@ export class LogicFlowService {
 
         instance.currentApprovers = instance.currentApprovers ? [...instance.currentApprovers] : null;
         instance.approvalHistory = [...instance.approvalHistory];
-        return await this.instanceRepo.save(instance);
+        const saved = await this.instanceRepo.save(instance);
+
+        if (status == '3') {
+            await this.dispatchInstanceNotifications(
+                saved,
+                { isCompleted: true, status: '3', currentNodeId: null, currentApproverId: null },
+                { actorName: currentUserName, comment },
+            );
+        } else if (status == '2') {
+            await this.dispatchInstanceNotifications(
+                saved,
+                {
+                    isCompleted: saved.status === '2' || saved.status === '3',
+                    status: (saved.status as '1' | '2' | '3') || '1',
+                    currentNodeId: saved.currentNodeId,
+                    currentApproverId: saved.currentApproverId,
+                    currentApprovers: saved.currentApprovers || undefined,
+                    approvalMode: saved.approvalMode,
+                },
+                { actorName: currentUserName },
+            );
+        }
+        return saved;
     }
     // 辅助函数：查找并执行下一个流转节点，支持多 AI 智能体串联审查、条件分支与人工审批
     private async traverseToNextApprovalNode(
@@ -1318,6 +1346,59 @@ export class LogicFlowService {
         instance.approvalHistory = [...(instance.approvalHistory || [])];
     }
 
+    /**
+     * 审批流站内信与 SSE 实时推送统一调度器
+     * - 待办态 (status === '1')：通知所有新生成的当前审批人 / HITL 特批人
+     * - 终态 (status === '2' | '3')：通知流程发起人审批结果
+     */
+    private async dispatchInstanceNotifications(
+        instance: ApprovalInstance,
+        stepResult: FlowStepResult,
+        extra?: { actorName?: string; comment?: string },
+    ): Promise<void> {
+        if (!this.notificationService || !instance) return;
+
+        if (stepResult.status === '1') {
+            const approverIds = Array.isArray(stepResult.currentApprovers) && stepResult.currentApprovers.length > 0
+                ? stepResult.currentApprovers.map(a => Number(a.userId)).filter(id => id > 0)
+                : stepResult.currentApproverId
+                  ? [Number(stepResult.currentApproverId)]
+                  : [];
+            if (approverIds.length === 0) return;
+
+            const isSuspended = Boolean(instance.formData?._isSuspended);
+            const actorText = extra?.actorName ? `由「${extra.actorName}」审批流转至您，` : '';
+            await this.notificationService.notifyUsers({
+                userIds: approverIds,
+                type: 'todo',
+                title: isSuspended ? '待特批放行提醒' : '新待办审批提醒',
+                content: `申请人「${instance.userName || '员工'}」的《${instance.title}》${actorText}请及时处理。`,
+                bizType: 'workflow',
+                bizId: instance.id,
+                targetComponent: 'workbench/myAgent',
+            });
+            return;
+        }
+
+        if ((stepResult.status === '2' || stepResult.status === '3') && instance.applicantId) {
+            const passed = stepResult.status === '2';
+            const actorText = extra?.actorName ? `经「${extra.actorName}」` : '经流程引擎';
+            const reasonSuffix =
+                !passed && (extra?.comment || stepResult.finishReason)
+                    ? `（原因：${extra?.comment || stepResult.finishReason}）`
+                    : '';
+            await this.notificationService.notifyUsers({
+                userIds: [Number(instance.applicantId)],
+                type: passed ? 'approved' : 'rejected',
+                title: passed ? '审批通过通知' : '审批驳回通知',
+                content: `您发起的《${instance.title}》${actorText}${passed ? '已审批通过' : '已被驳回'}${reasonSuffix}。`,
+                bizType: 'workflow',
+                bizId: instance.id,
+                targetComponent: 'workbench/initiatedByMe',
+            });
+        }
+    }
+
     // 格式化时间为 YYYY-MM-DD HH:mm:ss
     private formatDate(date: Date): string {
         const year = date.getFullYear();
@@ -1452,7 +1533,13 @@ export class LogicFlowService {
             instance.currentApproverId = null;
             instance.currentApprovers = null;
             console.log(`❌ [流程引擎] 实例 #${instanceId} 经特批人驳回，流程结束`);
-            return await this.instanceRepo.save(instance);
+            const savedReject = await this.instanceRepo.save(instance);
+            await this.dispatchInstanceNotifications(
+                savedReject,
+                { isCompleted: true, status: '3', currentNodeId: null, currentApproverId: null },
+                { actorName: currentUser.userName || '特批复核人', comment: dto.comment },
+            );
+            return savedReject;
         }
 
         // 4. 特批放行：沿着 AI 节点的出边自动向下继续推进后续节点！
@@ -1473,7 +1560,13 @@ export class LogicFlowService {
                 approvedAt: this.formatDate(new Date()),
             });
             console.log(`🎉 [流程引擎] 实例 #${instanceId} 特批放行且无后续节点，流程通过结单`);
-            return await this.instanceRepo.save(instance);
+            const savedPass = await this.instanceRepo.save(instance);
+            await this.dispatchInstanceNotifications(
+                savedPass,
+                { isCompleted: true, status: '2', currentNodeId: null, currentApproverId: null },
+                { actorName: currentUser.userName || '特批复核人' },
+            );
+            return savedPass;
         }
 
         const nextNode = nodes.find(node => node.id === nextEdge.targetNodeId);
@@ -1502,6 +1595,9 @@ export class LogicFlowService {
 
                 this.applyStepResultToInstance(savedInstance, stepResult, nodes);
                 await this.instanceRepo.save(savedInstance);
+                await this.dispatchInstanceNotifications(savedInstance, stepResult, {
+                    actorName: currentUser.userName || '特批复核人',
+                });
                 console.log(`✅ [流程引擎] 实例 #${instanceId} 特批下游异步流转完成，当前状态: ${savedInstance.status} (${stepResult.isCompleted ? (savedInstance.status === '2' ? '自动通过完结' : '自动驳回完结') : `已流转至审批人 ID: ${savedInstance.currentApproverId}`})`);
             } catch (asyncErr: any) {
                 console.error(`❌ [流程引擎] 实例 #${instanceId} 特批下游异步流转发生异常:`, asyncErr);
