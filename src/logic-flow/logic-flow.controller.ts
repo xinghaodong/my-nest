@@ -1,4 +1,4 @@
-import { Controller, Get, Post, Body, Patch, Param, Delete, Query, BadRequestException } from '@nestjs/common';
+import { Controller, Get, Post, Body, Patch, Param, Delete, Query, BadRequestException, Req } from '@nestjs/common';
 import { LogicFlowService } from './logic-flow.service';
 import { CreateLogicFlowDto } from './dto/create-logic-flow.dto';
 import { UpdateLogicFlowDto } from './dto/update-logic-flow.dto';
@@ -43,14 +43,60 @@ export class LogicFlowController {
 
     // 获取自己的审批列表(查看自己发起的流程记录)
     @Get('getMyInstances')
-    getMyInstances(@Query('userId') userId: number, @Query('page') page: number, @Query('pageSize') pageSize: number) {
-        return this.logicFlowService.getMyInstances(userId, page, pageSize);
+    getMyInstances(
+        @Req() req: any,
+        @Query('userId') userId: number,
+        @Query('page') page: number,
+        @Query('pageSize') pageSize: number,
+        @Query('title') title?: string,
+    ) {
+        return this.logicFlowService.getMyInstances(Number(userId || req?.user?.userId), page, pageSize, title);
     }
 
     // 我的待办任务列表
     @Get('getMyTodoInstances')
-    getMyTodoInstances(@Query('userId') userId: number, @Query('page') page: number, @Query('pageSize') pageSize: number) {
-        return this.logicFlowService.getMyTodoInstances(userId, page, pageSize);
+    getMyTodoInstances(
+        @Req() req: any,
+        @Query('userId') userId: number,
+        @Query('page') page: number,
+        @Query('pageSize') pageSize: number,
+        @Query('title') title?: string,
+    ) {
+        return this.logicFlowService.getMyTodoInstances(Number(userId || req?.user?.userId), page, pageSize, title);
+    }
+
+    // 我的已办历史列表
+    @Get('getMyDoneInstances')
+    getMyDoneInstances(
+        @Req() req: any,
+        @Query('userId') userId: number,
+        @Query('page') page: number,
+        @Query('pageSize') pageSize: number,
+        @Query('title') title?: string,
+    ) {
+        return this.logicFlowService.getMyDoneInstances(Number(req?.user?.userId || userId), page, pageSize, title);
+    }
+
+    // 发起人主动撤回未完结流程
+    @Post('withdraw')
+    withdraw(@Req() req: any, @Body() body: { id: number; reason?: string }) {
+        if (!body?.id) throw new BadRequestException('审批实例 ID 不能为空');
+        return this.logicFlowService.withdrawInstance(
+            Number(body.id),
+            { userId: Number(req?.user?.userId), userName: req?.user?.username },
+            body.reason,
+        );
+    }
+
+    // 发起人一键催办当前审批人
+    @Post('urge')
+    urge(@Req() req: any, @Body() body: { id: number; message?: string }) {
+        if (!body?.id) throw new BadRequestException('审批实例 ID 不能为空');
+        return this.logicFlowService.urgeInstance(
+            Number(body.id),
+            { userId: Number(req?.user?.userId), userName: req?.user?.username },
+            body.message,
+        );
     }
 
     // 处理审批

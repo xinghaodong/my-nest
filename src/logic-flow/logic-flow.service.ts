@@ -1,4 +1,4 @@
-import { BadRequestException, HttpException, Injectable, Optional } from '@nestjs/common';
+import { BadRequestException, HttpException, Injectable, Logger, OnModuleInit, Optional } from '@nestjs/common';
 import { CreateLogicFlowDto } from './dto/create-logic-flow.dto';
 import { UpdateLogicFlowDto } from './dto/update-logic-flow.dto';
 import { InjectRepository } from '@nestjs/typeorm';
@@ -6,8 +6,10 @@ import { LogicFlow } from './entities/logic-flow.entity';
 import { Repository, Brackets } from 'typeorm';
 import { FormDesign } from '../form-design/entities/form-design.entity';
 import { ApprovalInstance } from './entities/approval-instance.entity';
+import { Menu } from '../menus/entities/menu.entity';
 import { InternalusersService } from '../internalusers/internalusers.service';
 import { AgentFlowService } from '../agent-flow/agent-flow.service';
+import { RedisService } from '../common/redis/redis.service';
 import { extractAllAttachmentFiles } from '../common/utils/form-attachment.util';
 import { SafeConditionEvaluator } from '../common/utils/safe-condition-evaluator.util';
 import {
@@ -30,7 +32,9 @@ export interface FlowStepResult {
 }
 
 @Injectable()
-export class LogicFlowService {
+export class LogicFlowService implements OnModuleInit {
+    private readonly logger = new Logger(LogicFlowService.name);
+
     constructor(
         @InjectRepository(LogicFlow)
         private logicFlowRepository: Repository<LogicFlow>,
@@ -38,13 +42,67 @@ export class LogicFlowService {
         private formRepo: Repository<FormDesign>,
         @InjectRepository(ApprovalInstance)
         private instanceRepo: Repository<ApprovalInstance>,
-        private readonly internalusersService: InternalusersService,
-        private readonly agentFlowService: AgentFlowService,
+        @Optional()
+        @InjectRepository(Menu)
+        private readonly menuRepo?: Repository<Menu>,
+        private readonly internalusersService?: InternalusersService,
+        private readonly agentFlowService?: AgentFlowService,
         @Optional()
         private readonly approverResolver?: LogicFlowApproverResolver,
         @Optional()
         private readonly notificationService?: NotificationService,
+        @Optional()
+        private readonly redisService?: RedisService,
     ) {}
+
+    async onModuleInit(): Promise<void> {
+        await this.ensureApprovedByMeMenu();
+    }
+
+    /**
+     * 幂等确保工作台下存在「我已办的」菜单，并同步继承「我的待办」的角色授权
+     */
+    private async ensureApprovedByMeMenu(): Promise<void> {
+        if (!this.menuRepo) return;
+        try {
+            const exists = await this.menuRepo.findOne({ where: { code: 'approvedByMe' } });
+            if (exists) return;
+
+            const parentMenu = await this.menuRepo.findOne({ where: { code: 'gzt' } });
+            if (!parentMenu) return;
+
+            const created = await this.menuRepo.save(
+                this.menuRepo.create({
+                    name: '我已办的',
+                    url: 'approvedByMe',
+                    parentId: parentMenu.id,
+                    component: 'workbench/approvedByMe',
+                    icon: 'Checked',
+                    keepalive: '0',
+                    vuepage: '1',
+                    sorts: 3,
+                    code: 'approvedByMe',
+                    menutype: '1',
+                    isscreen: '1',
+                }),
+            );
+
+            const myAgentMenu = await this.menuRepo.findOne({ where: { code: 'myAgent' } });
+            if (myAgentMenu) {
+                await this.menuRepo.query(
+                    'INSERT IGNORE INTO role_menus_menu (roleId, menuId) SELECT roleId, ? FROM role_menus_menu WHERE menuId = ?',
+                    [created.id, myAgentMenu.id],
+                );
+            }
+
+            if (this.redisService) {
+                await this.redisService.delPattern('menus:*');
+            }
+            this.logger.log(`已自动注册工作台菜单「我已办的」(id=${created.id})`);
+        } catch (err: any) {
+            this.logger.warn(`自动注册「我已办的」菜单跳过: ${err?.message || err}`);
+        }
+    }
 
     async create(createLogicFlowDto: CreateLogicFlowDto): Promise<LogicFlow> {
         // 🌟 1. 严格一对一校验：一个表单只能绑定一个流程模板，禁止重复绑定
@@ -528,11 +586,17 @@ export class LogicFlowService {
 
                 this.applyStepResultToInstance(instance, stepResult, graphData?.nodes || []);
 
+                if (await this.isInstanceWithdrawn(instance.id)) {
+                    this.logger.log(`实例 #${instance.id} 在后台异步执行期间已被撤回，忽略覆盖保存与通知推送`);
+                    return;
+                }
+
                 // 将 AI 审查后的表单数据、审查报告历史、当前节点及状态更新入库
                 await this.instanceRepo.save(instance);
                 await this.dispatchInstanceNotifications(instance, stepResult);
                 console.log(`✅ [流程引擎] 实例 #${instance.id} 后台异步流转完成，当前状态: ${instance.status} (${stepResult.isCompleted ? (instance.status === '2' ? '自动通过完结' : '自动驳回完结') : `已流转至审批人 ID: ${instance.currentApproverId}`})`);
             } catch (asyncErr) {
+                if (await this.isInstanceWithdrawn(instance.id)) return;
                 console.error(`❌ [流程引擎] 实例 #${instance.id} 后台异步流转发生异常:`, asyncErr);
                 instance.status = '3';
                 instance.currentNodeId = null;
@@ -561,34 +625,38 @@ export class LogicFlowService {
     }
 
     // 获取我的审批流程数据 (轻量列表，不返回 formData/approvalHistory/form，详情由 detail 接口获取)
-    async getMyInstances(userId: number, page?: number, pageSize: number = 10): Promise<{ data: Partial<ApprovalInstance>[]; total: number }> {
+    async getMyInstances(userId: number, page?: number, pageSize: number = 10, title?: string): Promise<{ data: Partial<ApprovalInstance>[]; total: number }> {
         const pageNum = page && Number(page) > 0 ? Number(page) : 1;
         const size = pageSize && Number(pageSize) > 0 ? Number(pageSize) : 10;
-        const [data, total] = await this.instanceRepo.findAndCount({
-            where: { applicantId: userId },
-            select: [
-                'id',
-                'title',
-                'status',
-                'currentNodeId',
-                'applicantId',
-                'userName',
-                'workflowId',
-                'formId',
-                'currentApproverId',
-                'created_at',
-                'updated_at',
-            ],
-            skip: (pageNum - 1) * size,
-            take: size,
-            order: { id: 'DESC' }, // 最新发起的数据排在第一位
-        });
+        const qb = this.instanceRepo.createQueryBuilder('instance')
+            .where('instance.applicantId = :applicantId', { applicantId: Number(userId) })
+            .select([
+                'instance.id',
+                'instance.title',
+                'instance.status',
+                'instance.currentNodeId',
+                'instance.applicantId',
+                'instance.userName',
+                'instance.workflowId',
+                'instance.formId',
+                'instance.currentApproverId',
+                'instance.created_at',
+                'instance.updated_at',
+            ])
+            .skip((pageNum - 1) * size)
+            .take(size)
+            .orderBy('instance.id', 'DESC');
+
+        if (title && title.trim()) {
+            qb.andWhere('instance.title LIKE :title', { title: `%${title.trim()}%` });
+        }
+
+        const [data, total] = await qb.getManyAndCount();
         return { data, total };
     }
 
     // 获取我的代办任务列表 (支持单人待办 + 会签/或签多人待办)
-    // 获取我的代办任务列表 (支持单人待办 + 会签/或签多人待办)
-    async getMyTodoInstances(userId: number, page?: number, pageSize: number = 10): Promise<{ data: Partial<ApprovalInstance>[]; total: number }> {
+    async getMyTodoInstances(userId: number, page?: number, pageSize: number = 10, title?: string): Promise<{ data: Partial<ApprovalInstance>[]; total: number }> {
         const pageNum = page && Number(page) > 0 ? Number(page) : 1;
         const size = pageSize && Number(pageSize) > 0 ? Number(pageSize) : 10;
         const targetUserId = Number(userId);
@@ -622,6 +690,10 @@ export class LogicFlowService {
             .take(size)
             .orderBy('instance.id', 'DESC');
 
+        if (title && title.trim()) {
+            qb.andWhere('instance.title LIKE :title', { title: `%${title.trim()}%` });
+        }
+
         const [data, total] = await qb.getManyAndCount();
 
         // 内存精准校准：对于已取出的待办单据，若包含 currentApprovers，必须确保该用户状态确为 pending
@@ -635,6 +707,257 @@ export class LogicFlowService {
         });
 
         return { data: filteredData, total };
+    }
+
+    /**
+     * 获取「我已办的」历史审批列表（匹配 approvalHistory 中留有本人审批或特批决策记录的流程实例）
+     */
+    async getMyDoneInstances(
+        userId: number,
+        page?: number,
+        pageSize: number = 10,
+        title?: string,
+    ): Promise<{ data: any[]; total: number }> {
+        const targetUserId = Number(userId);
+        if (!Number.isFinite(targetUserId) || targetUserId <= 0) {
+            return { data: [], total: 0 };
+        }
+        const pageNum = page && Number(page) > 0 ? Number(page) : 1;
+        const size = pageSize && Number(pageSize) > 0 ? Number(pageSize) : 10;
+
+        const qb = this.instanceRepo
+            .createQueryBuilder('instance')
+            .where(
+                new Brackets(sub => {
+                    sub.where(`JSON_CONTAINS(instance.approvalHistory, JSON_OBJECT('approverId', :uidNum))`, {
+                        uidNum: targetUserId,
+                    })
+                        .orWhere(`JSON_CONTAINS(instance.approvalHistory, JSON_OBJECT('approverId', :uidStr))`, {
+                            uidStr: String(targetUserId),
+                        })
+                        .orWhere(
+                            `JSON_CONTAINS(instance.approvalHistory, JSON_OBJECT('specialApproval', JSON_OBJECT('approverId', :uidNum)))`,
+                            { uidNum: targetUserId },
+                        );
+                }),
+            )
+            .select([
+                'instance.id',
+                'instance.title',
+                'instance.status',
+                'instance.currentNodeId',
+                'instance.applicantId',
+                'instance.userName',
+                'instance.workflowId',
+                'instance.formId',
+                'instance.approvalHistory',
+                'instance.created_at',
+                'instance.updated_at',
+            ])
+            .skip((pageNum - 1) * size)
+            .take(size)
+            .orderBy('instance.id', 'DESC');
+
+        if (title && title.trim()) {
+            qb.andWhere('instance.title LIKE :title', { title: `%${title.trim()}%` });
+        }
+
+        const [rows, total] = await qb.getManyAndCount();
+        const data = rows.map(item => {
+            const histories = Array.isArray(item.approvalHistory) ? item.approvalHistory : [];
+            const myDecision =
+                [...histories]
+                    .reverse()
+                    .find(
+                        h =>
+                            (Number(h?.approverId) === targetUserId ||
+                                Number(h?.specialApproval?.approverId) === targetUserId) &&
+                            h?.nodeId !== 'start' &&
+                            h?.type !== 'withdraw' &&
+                            h?.type !== 'error',
+                    ) || null;
+
+            return {
+                id: item.id,
+                title: item.title,
+                status: item.status,
+                currentNodeId: item.currentNodeId,
+                applicantId: item.applicantId,
+                userName: item.userName,
+                workflowId: item.workflowId,
+                formId: item.formId,
+                created_at: item.created_at,
+                updated_at: item.updated_at,
+                myDecision: myDecision
+                    ? {
+                          status: myDecision.status,
+                          comment: myDecision.comment || '',
+                          approvedAt: this.formatDateString(myDecision.approvedAt),
+                          title: myDecision.title || (myDecision.type === 'special-approval' ? 'AI人工特批' : '节点审批'),
+                      }
+                    : null,
+            };
+        });
+
+        return { data, total };
+    }
+
+    /**
+     * 发起人主动撤回未完结流程（状态置为 4=已撤回）
+     */
+    async withdrawInstance(
+        instanceId: number,
+        currentUser: { userId: number; userName?: string },
+        reason?: string,
+    ) {
+        const targetUserId = Number(currentUser?.userId);
+        const instance = await this.instanceRepo.findOne({ where: { id: Number(instanceId) } });
+        if (!instance) {
+            throw new BadRequestException('流程实例不存在');
+        }
+        if (Number(instance.applicantId) !== targetUserId) {
+            throw new BadRequestException('只有流程发起人本人才能撤回该申请');
+        }
+        if (!['0', '1'].includes(String(instance.status))) {
+            throw new BadRequestException('当前流程已处理完结，无法撤回');
+        }
+
+        const pendingApproverIds = this.collectActiveApproverIds(instance);
+        const actorUser = await this.internalusersService?.findUserSimple(targetUserId);
+        const actorName = currentUser?.userName || actorUser?.name || instance.userName || '申请人';
+
+        instance.status = '4';
+        instance.currentNodeId = null;
+        instance.currentApproverId = null;
+        instance.currentApprovers = null;
+        if (instance.formData && typeof instance.formData === 'object') {
+            delete instance.formData._isSuspended;
+            delete instance.formData._suspendedNodeId;
+            delete instance.formData._suspendedSuspendInfo;
+            delete instance.formData._suspendedAgentRole;
+            instance.formData = { ...instance.formData };
+        }
+
+        const historyList = Array.isArray(instance.approvalHistory) ? [...instance.approvalHistory] : [];
+        historyList.push({
+            nodeId: 'withdraw',
+            title: '发起人撤回',
+            type: 'withdraw',
+            userName: actorName,
+            status: '4',
+            comment: reason?.trim() || '申请人主动撤回流程',
+            approvedAt: this.formatDate(new Date()),
+        });
+        instance.approvalHistory = historyList;
+
+        const saved = await this.instanceRepo.save(instance);
+
+        if (this.notificationService && pendingApproverIds.length > 0) {
+            await this.notificationService.notifyUsers({
+                userIds: pendingApproverIds,
+                type: 'info',
+                title: '待办流程已撤回',
+                content: `申请人「${actorName}」已撤回《${instance.title}》，该待办无需继续处理。`,
+                bizType: 'workflow',
+                bizId: instance.id,
+                targetComponent: 'workbench/myAgent',
+            });
+        }
+
+        return {
+            id: saved.id,
+            status: saved.status,
+            message: '流程已成功撤回',
+        };
+    }
+
+    /**
+     * 发起人一键催办当前停驻审批人（复用站内信与 SSE 实时推送，内置 3 分钟冷却防刷）
+     */
+    async urgeInstance(
+        instanceId: number,
+        currentUser: { userId: number; userName?: string },
+        message?: string,
+    ) {
+        const targetUserId = Number(currentUser?.userId);
+        const instance = await this.instanceRepo.findOne({ where: { id: Number(instanceId) } });
+        if (!instance) {
+            throw new BadRequestException('流程实例不存在');
+        }
+        if (Number(instance.applicantId) !== targetUserId) {
+            throw new BadRequestException('只有流程发起人本人才能发起催办');
+        }
+        if (String(instance.status) === '0') {
+            throw new BadRequestException('AI 正在后台进行合规初审，请稍候后再操作');
+        }
+        if (String(instance.status) !== '1') {
+            throw new BadRequestException('当前流程已结束，无需催办');
+        }
+
+        const approverIds = this.collectActiveApproverIds(instance);
+        if (approverIds.length === 0) {
+            throw new BadRequestException('未找到当前节点待审批人，无法发送催办提醒');
+        }
+
+        const now = Date.now();
+        const cooldownMs = 3 * 60 * 1000;
+        const lastUrgeAt = Number(instance.formData?._lastUrgeAt || 0);
+        if (lastUrgeAt > 0 && now - lastUrgeAt < cooldownMs) {
+            const remainSeconds = Math.max(1, Math.ceil((cooldownMs - (now - lastUrgeAt)) / 1000));
+            throw new BadRequestException(`催办过于频繁，请 ${remainSeconds} 秒后再试`);
+        }
+
+        instance.formData = {
+            ...(instance.formData || {}),
+            _lastUrgeAt: now,
+        };
+        await this.instanceRepo.save(instance);
+
+        const actorUser = await this.internalusersService?.findUserSimple(targetUserId);
+        const actorName = currentUser?.userName || actorUser?.name || instance.userName || '申请人';
+        const customSuffix = message && message.trim() ? `（催办附言：${message.trim()}）` : '';
+
+        if (this.notificationService) {
+            await this.notificationService.notifyUsers({
+                userIds: approverIds,
+                type: 'todo',
+                title: '紧急催办提醒',
+                content: `申请人「${actorName}」催办了《${instance.title}》${customSuffix}，请您尽快审批处理。`,
+                bizType: 'workflow',
+                bizId: instance.id,
+                targetComponent: 'workbench/myAgent',
+            });
+        }
+
+        return {
+            id: instance.id,
+            notifiedUserIds: approverIds,
+            cooldownSeconds: 180,
+            message: '已向当前审批人发送催办提醒',
+        };
+    }
+
+    private async isInstanceWithdrawn(instanceId: number): Promise<boolean> {
+        const latest = await this.instanceRepo.findOne({
+            where: { id: Number(instanceId) },
+            select: ['id', 'status'],
+        });
+        return String(latest?.status) === '4';
+    }
+
+    private collectActiveApproverIds(instance: ApprovalInstance): number[] {
+        const approvers = Array.isArray(instance.currentApprovers) ? instance.currentApprovers : [];
+        if (approvers.length > 0) {
+            const pendingIds = approvers
+                .filter(a => a.status === 'pending')
+                .map(a => Number(a.userId))
+                .filter(id => Number.isFinite(id) && id > 0);
+            if (pendingIds.length > 0) {
+                return Array.from(new Set(pendingIds));
+            }
+        }
+        const singleId = Number(instance.currentApproverId);
+        return Number.isFinite(singleId) && singleId > 0 ? [singleId] : [];
     }
 
     // 处理审批(同意、拒绝)
@@ -1477,6 +1800,7 @@ export class LogicFlowService {
             nodeId: currentNode.id,
             title: `${currentNode.text?.value || 'AI智能初审'} - 人工特批`,
             type: 'special-approval',
+            approverId: Number(currentUser.userId),
             status: dto.approved ? '2' : '3',
             userName: currentUser.userName || '特批复核人',
             comment: dto.comment || approvalActionText,
@@ -1594,12 +1918,17 @@ export class LogicFlowService {
                 );
 
                 this.applyStepResultToInstance(savedInstance, stepResult, nodes);
+                if (await this.isInstanceWithdrawn(savedInstance.id)) {
+                    this.logger.log(`实例 #${savedInstance.id} 在特批下游异步执行期间已被撤回，忽略覆盖保存与通知推送`);
+                    return;
+                }
                 await this.instanceRepo.save(savedInstance);
                 await this.dispatchInstanceNotifications(savedInstance, stepResult, {
                     actorName: currentUser.userName || '特批复核人',
                 });
                 console.log(`✅ [流程引擎] 实例 #${instanceId} 特批下游异步流转完成，当前状态: ${savedInstance.status} (${stepResult.isCompleted ? (savedInstance.status === '2' ? '自动通过完结' : '自动驳回完结') : `已流转至审批人 ID: ${savedInstance.currentApproverId}`})`);
             } catch (asyncErr: any) {
+                if (await this.isInstanceWithdrawn(savedInstance.id)) return;
                 console.error(`❌ [流程引擎] 实例 #${instanceId} 特批下游异步流转发生异常:`, asyncErr);
                 savedInstance.status = '3';
                 savedInstance.currentNodeId = null;
