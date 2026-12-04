@@ -10,14 +10,18 @@ export interface LlmCallOptions {
     temperature?: number;
     timeoutMs?: number;
     model?: string;
-    preferredProvider?: 'zhipu' | 'ollama';
+    preferredProvider?: 'zhipu' | 'ollama' | 'deepseek' | 'openai';
     keepAlive?: string | number;
+    onToken?: (delta: string, accumulated: string) => void;
+    onReasoning?: (delta: string, accumulated: string) => void;
+    signal?: AbortSignal;
 }
 
 export interface UseAgentLlmReturn {
     callModelApi: (systemPrompt: string, userPrompt: string, options?: LlmCallOptions) => Promise<string>;
     callZhipuDirect: (systemPrompt: string, userPrompt: string, options?: LlmCallOptions) => Promise<string>;
     callOllamaDirect: (systemPrompt: string, userPrompt: string, options?: LlmCallOptions) => Promise<string>;
+    callDeepseekDirect: (systemPrompt: string, userPrompt: string, options?: LlmCallOptions) => Promise<string>;
     parseModelJson: <T = any>(rawText: string) => T;
     cleanJsonOutput: (rawText: string) => string;
     getOllamaBaseUrl: () => string;
@@ -66,21 +70,68 @@ export function useAgentLlm(roleTag: string = 'AI智能体'): UseAgentLlmReturn 
     }
 
     /**
-     * 直接调用智谱 AI (GLM-4 / GLM-4-flash) - 直接非流式返回
+     * 归一化 OpenAI / 中转站聊天补全端点（兼容根域名、/v1、/v4 及完整 /chat/completions）
      */
-    async function callZhipuDirect(systemPrompt: string, userPrompt: string, options?: LlmCallOptions): Promise<string> {
-        const apiKey = getFreshEnv('ZHIPU_API_KEY') || '6c13192ca1df4e8d8f4ab2f5caa0011f.0xI3XkLDeFX6U4qA';
-        const modelName = options?.model || getFreshEnv('AI_ZP_DEFAULT_MODEL') || 'glm-4-flash';
-        const timeoutMs = options?.timeoutMs || 40000;
+    function resolveOpenAiChatEndpoint(rawBaseUrl: string, defaultBaseUrl: string): string {
+        const clean = (rawBaseUrl || defaultBaseUrl).trim().replace(/\/+$/, '');
+        if (/\/chat\/completions$/i.test(clean)) {
+            return clean;
+        }
+        if (/\/v\d+$/i.test(clean)) {
+            return `${clean}/chat/completions`;
+        }
+        return `${clean}/v1/chat/completions`;
+    }
 
-        console.log(`🌐 [useAgentLlm:${roleTag}] 正在发起智谱 GLM 调用 -> 模型: ${modelName} (超时: ${timeoutMs / 1000}秒)`);
+    function waitWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+        return new Promise((resolve, reject) => {
+            if (signal?.aborted) {
+                reject(new DOMException('Aborted', 'AbortError'));
+                return;
+            }
+            const timer = setTimeout(() => {
+                signal?.removeEventListener('abort', onAbort);
+                resolve();
+            }, ms);
+            const onAbort = () => {
+                clearTimeout(timer);
+                reject(new DOMException('Aborted', 'AbortError'));
+            };
+            signal?.addEventListener('abort', onAbort, { once: true });
+        });
+    }
+
+    function isRateLimitError(err: any): boolean {
+        const msg = String(err?.message || err || '');
+        return /\b429\b/.test(msg) || msg.includes('"code":"1305"') || msg.includes('访问量过大');
+    }
+
+    /**
+     * 通用 OpenAI 兼容 Chat Completions 调用器（统一支持智谱 / DeepSeek / 中转站流式与非流式）
+     */
+    async function requestOpenAiChatCompletion(params: {
+        providerLabel: string;
+        endpointUrl: string;
+        apiKey: string;
+        modelName: string;
+        timeoutMs: number;
+        systemPrompt: string;
+        userPrompt: string;
+        options?: LlmCallOptions;
+    }): Promise<string> {
+        const { providerLabel, endpointUrl, apiKey, modelName, timeoutMs, systemPrompt, userPrompt, options } = params;
+        const enableStream = typeof options?.onToken === 'function';
+
+        console.log(`🌐 [useAgentLlm:${roleTag}] 正在发起 ${providerLabel} 调用 -> 模型: ${modelName} (模式: ${enableStream ? 'SSE流式' : '直出'}, 超时: ${timeoutMs / 1000}秒)`);
         const startTime = Date.now();
 
         const controller = new AbortController();
         const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+        const onExternalAbort = () => controller.abort();
+        options?.signal?.addEventListener('abort', onExternalAbort, { once: true });
 
         try {
-            const response = await fetch('https://open.bigmodel.cn/api/paas/v4/chat/completions', {
+            const response = await fetch(endpointUrl, {
                 method: 'POST',
                 headers: {
                     'Content-Type': 'application/json',
@@ -93,48 +144,159 @@ export function useAgentLlm(roleTag: string = 'AI智能体'): UseAgentLlmReturn 
                         { role: 'user', content: userPrompt },
                     ],
                     temperature: options?.temperature ?? 0.1,
-                    stream: false, // 🌟 采用直接非流式返回，彻底杜绝并发乱码！
+                    stream: enableStream,
                 }),
                 signal: controller.signal,
             });
 
-            clearTimeout(timeoutId);
-
             if (!response.ok) {
                 const errText = await response.text().catch(() => '');
-                throw new Error(`智谱 API 响应错误: ${response.status} - ${errText}`);
+                throw new Error(`${providerLabel} API 响应错误: ${response.status} - ${errText}`);
             }
 
-            const data: any = await response.json();
-            const fullContent = data.choices?.[0]?.message?.content || '';
+            let fullContent = '';
+            let fullReasoning = '';
+            if (enableStream && response.body) {
+                const reader = response.body.getReader();
+                const decoder = new TextDecoder('utf-8');
+                let buffer = '';
+
+                const consumeLine = (line: string) => {
+                    const trimmed = line.trim();
+                    if (!trimmed || !trimmed.startsWith('data:')) return;
+                    const dataStr = trimmed.slice(5).trim();
+                    if (!dataStr || dataStr === '[DONE]') return;
+                    try {
+                        const chunk = JSON.parse(dataStr);
+                        const reasoningDelta = chunk?.choices?.[0]?.delta?.reasoning_content || '';
+                        if (reasoningDelta) {
+                            fullReasoning += reasoningDelta;
+                            options?.onReasoning?.(reasoningDelta, fullReasoning);
+                        }
+                        const delta = chunk?.choices?.[0]?.delta?.content || '';
+                        if (delta) {
+                            fullContent += delta;
+                            options?.onToken?.(delta, fullContent);
+                        }
+                    } catch {
+                        // 忽略半截 JSON 分片
+                    }
+                };
+
+                while (true) {
+                    const { done, value } = await reader.read();
+                    if (done) {
+                        if (buffer.trim()) {
+                            buffer.split(/\r?\n/).forEach(consumeLine);
+                        }
+                        break;
+                    }
+                    buffer += decoder.decode(value, { stream: true });
+                    const lines = buffer.split(/\r?\n/);
+                    buffer = lines.pop() || '';
+                    lines.forEach(consumeLine);
+                }
+            } else {
+                const data: any = await response.json();
+                fullContent = data.choices?.[0]?.message?.content || '';
+            }
+
+            clearTimeout(timeoutId);
             const duration = Date.now() - startTime;
 
-            console.log(`\n==================== 🤖 [${roleTag} 智谱思考与决策原话 (耗时: ${duration}ms)] ====================`);
+            console.log(`\n==================== 🤖 [${roleTag} ${providerLabel} 思考与决策原话 (耗时: ${duration}ms)] ====================`);
             console.log(fullContent.trim());
             console.log(`==================================================================================\n`);
 
             return fullContent;
-        } catch (error) {
+        } catch (error: any) {
             clearTimeout(timeoutId);
-            if (error.name === 'AbortError' || error.message?.includes('aborted')) {
-                throw new Error(`智谱模型 [${modelName}] 推理超时 (超过 ${timeoutMs / 1000}秒)`);
+            if (options?.signal?.aborted) {
+                throw error;
+            }
+            if (error?.name === 'AbortError' || error?.message?.includes('aborted')) {
+                throw new Error(`${providerLabel}模型 [${modelName}] 推理超时 (超过 ${timeoutMs / 1000}秒)`);
             }
             throw error;
+        } finally {
+            options?.signal?.removeEventListener('abort', onExternalAbort);
         }
     }
 
     /**
-     * 直接调用本地 / 远程 Ollama - 直接非流式返回
+     * 直接调用智谱 AI (内置 429/1305 1.5s 退避重试 + 自动切回备用 glm-4-flash 并发池)
+     */
+    async function callZhipuDirect(systemPrompt: string, userPrompt: string, options?: LlmCallOptions): Promise<string> {
+        const apiKey = getFreshEnv('ZHIPU_API_KEY') || '6c13192ca1df4e8d8f4ab2f5caa0011f.0xI3XkLDeFX6U4qA';
+        const primaryModel = options?.model || getFreshEnv('AI_ZP_DEFAULT_MODEL') || 'glm-4-flash';
+        const fallbackModel = getFreshEnv('AI_ZP_FALLBACK_MODEL') || 'glm-4-flash';
+        const timeoutMs = options?.timeoutMs || 40000;
+        const endpointUrl = 'https://open.bigmodel.cn/api/paas/v4/chat/completions';
+
+        try {
+            return await requestOpenAiChatCompletion({
+                providerLabel: '智谱',
+                endpointUrl,
+                apiKey,
+                modelName: primaryModel,
+                timeoutMs,
+                systemPrompt,
+                userPrompt,
+                options,
+            });
+        } catch (firstErr: any) {
+            if (options?.signal?.aborted || !isRateLimitError(firstErr)) {
+                throw firstErr;
+            }
+
+            console.warn(`⏳ [useAgentLlm:${roleTag}] 智谱 [${primaryModel}] 触发 429/1305 限流，等待 1.5s 后自动重试...`);
+            await waitWithAbort(1500, options?.signal);
+
+            try {
+                return await requestOpenAiChatCompletion({
+                    providerLabel: '智谱(退避重试)',
+                    endpointUrl,
+                    apiKey,
+                    modelName: primaryModel,
+                    timeoutMs,
+                    systemPrompt,
+                    userPrompt,
+                    options,
+                });
+            } catch (retryErr: any) {
+                if (options?.signal?.aborted || !isRateLimitError(retryErr) || primaryModel === fallbackModel) {
+                    throw retryErr;
+                }
+                console.warn(`🔄 [useAgentLlm:${roleTag}] 智谱 [${primaryModel}] 仍拥堵，自动切换至备用并发池 [${fallbackModel}]...`);
+                return await requestOpenAiChatCompletion({
+                    providerLabel: '智谱(备用池)',
+                    endpointUrl,
+                    apiKey,
+                    modelName: fallbackModel,
+                    timeoutMs,
+                    systemPrompt,
+                    userPrompt,
+                    options,
+                });
+            }
+        }
+    }
+
+    /**
+     * 直接调用本地 / 远程 Ollama - 支持流式与非流式双模式
      */
     async function callOllamaDirect(systemPrompt: string, userPrompt: string, options?: LlmCallOptions): Promise<string> {
         const ollamaHost = getOllamaBaseUrl();
         const modelName = options?.model || getFreshEnv('AI_BD_DEFAULT_MODEL') || 'gemma3:4b';
         const timeoutMs = options?.timeoutMs || Number(getFreshEnv('AI_OLLAMA_TIMEOUT_MS')) || 120000;
+        const enableStream = typeof options?.onToken === 'function';
 
-        console.log(`🌐 [useAgentLlm:${roleTag}] 正在发起本地 Ollama 调用 -> 地址: ${ollamaHost}, 模型: ${modelName} (超时: ${timeoutMs / 1000}秒)`);
+        console.log(`🌐 [useAgentLlm:${roleTag}] 正在发起本地 Ollama 调用 -> 地址: ${ollamaHost}, 模型: ${modelName} (模式: ${enableStream ? '流式' : '直出'}, 超时: ${timeoutMs / 1000}秒)`);
         const startTime = Date.now();
         const controller = new AbortController();
         const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+        const onExternalAbort = () => controller.abort();
+        options?.signal?.addEventListener('abort', onExternalAbort, { once: true });
 
         const keepAlive = options?.keepAlive || getFreshEnv('AI_OLLAMA_KEEP_ALIVE') || '5m';
         const numCtx = Number(getFreshEnv('AI_OLLAMA_NUM_CTX')) || 2048;
@@ -149,7 +311,7 @@ export function useAgentLlm(roleTag: string = 'AI智能体'): UseAgentLlmReturn 
                         { role: 'system', content: systemPrompt },
                         { role: 'user', content: userPrompt },
                     ],
-                    stream: false, // 🌟 采用直接非流式返回，彻底杜绝并发乱码！
+                    stream: enableStream,
                     keep_alive: keepAlive === '0' ? 0 : keepAlive,
                     options: {
                         temperature: options?.temperature ?? 0.1,
@@ -160,15 +322,51 @@ export function useAgentLlm(roleTag: string = 'AI智能体'): UseAgentLlmReturn 
                 signal: controller.signal,
             });
 
-            clearTimeout(timeoutId);
-
             if (!response.ok) {
                 const errDetail = await response.text().catch(() => '');
                 throw new Error(`Ollama 响应错误: ${response.status} ${response.statusText} ${errDetail ? `(${errDetail.trim()})` : ''}`);
             }
 
-            const data: any = await response.json();
-            const fullContent = data.message?.content || '';
+            let fullContent = '';
+            if (enableStream && response.body) {
+                const reader = response.body.getReader();
+                const decoder = new TextDecoder('utf-8');
+                let buffer = '';
+
+                const consumeLine = (line: string) => {
+                    const trimmed = line.trim();
+                    if (!trimmed) return;
+                    try {
+                        const chunk = JSON.parse(trimmed);
+                        const delta = chunk?.message?.content || '';
+                        if (delta) {
+                            fullContent += delta;
+                            options?.onToken?.(delta, fullContent);
+                        }
+                    } catch {
+                        // 忽略半截 NDJSON 行
+                    }
+                };
+
+                while (true) {
+                    const { done, value } = await reader.read();
+                    if (done) {
+                        if (buffer.trim()) {
+                            buffer.split(/\r?\n/).forEach(consumeLine);
+                        }
+                        break;
+                    }
+                    buffer += decoder.decode(value, { stream: true });
+                    const lines = buffer.split(/\r?\n/);
+                    buffer = lines.pop() || '';
+                    lines.forEach(consumeLine);
+                }
+            } else {
+                const data: any = await response.json();
+                fullContent = data.message?.content || '';
+            }
+
+            clearTimeout(timeoutId);
             const duration = Date.now() - startTime;
 
             console.log(`\n==================== 🤖 [${roleTag} 本地Ollama 思考与决策原话 (耗时: ${duration}ms)] ====================`);
@@ -178,11 +376,41 @@ export function useAgentLlm(roleTag: string = 'AI智能体'): UseAgentLlmReturn 
             return fullContent;
         } catch (error) {
             clearTimeout(timeoutId);
+            if (options?.signal?.aborted) {
+                throw error;
+            }
             if (error.name === 'AbortError' || error.message?.includes('aborted')) {
                 throw new Error(`Ollama 模型 [${modelName}] 推理超时 (超过 ${timeoutMs / 1000}秒)`);
             }
             throw error;
+        } finally {
+            options?.signal?.removeEventListener('abort', onExternalAbort);
         }
+    }
+
+    /**
+     * 通用 OpenAI 兼容 / DeepSeek 中转站调用器（支持任意中转地址自动补全 /v1/chat/completions）
+     */
+    async function callDeepseekDirect(systemPrompt: string, userPrompt: string, options?: LlmCallOptions): Promise<string> {
+        const apiKey = getFreshEnv('DEEPSEEK_API_KEY') || getFreshEnv('OPENAI_API_KEY');
+        if (!apiKey) {
+            throw new Error('未配置 DEEPSEEK_API_KEY / OPENAI_API_KEY，请在环境变量文件中补充后再使用中转站通道');
+        }
+        const rawBaseUrl = getFreshEnv('DEEPSEEK_BASE_URL') || getFreshEnv('OPENAI_BASE_URL') || 'https://api.deepseek.com';
+        const endpointUrl = resolveOpenAiChatEndpoint(rawBaseUrl, 'https://api.deepseek.com');
+        const modelName = options?.model || getFreshEnv('AI_DEEPSEEK_DEFAULT_MODEL') || getFreshEnv('OPENAI_MODEL') || 'deepseek-chat';
+        const timeoutMs = options?.timeoutMs || 60000;
+
+        return await requestOpenAiChatCompletion({
+            providerLabel: 'DeepSeek/中转站',
+            endpointUrl,
+            apiKey,
+            modelName,
+            timeoutMs,
+            systemPrompt,
+            userPrompt,
+            options,
+        });
     }
 
     /**
@@ -192,14 +420,23 @@ export function useAgentLlm(roleTag: string = 'AI智能体'): UseAgentLlmReturn 
         // 实时从 .env.development 读取 MODEL_PROVIDER，秒级热响应！
         const provider = (options?.preferredProvider || getFreshEnv('MODEL_PROVIDER') || 'zhipu').toLowerCase();
         const zhipuKey = getFreshEnv('ZHIPU_API_KEY') || '6c13192ca1df4e8d8f4ab2f5caa0011f.0xI3XkLDeFX6U4qA';
+        const relayOrDeepseekKey = getFreshEnv('DEEPSEEK_API_KEY') || getFreshEnv('OPENAI_API_KEY');
 
         let result = '';
 
-        // 🌟 选项 A: 如果配置为 ollama，优先走本地 Ollama 流式！
-        if (provider === 'ollama') {
+        if ((provider === 'deepseek' || provider === 'openai') && relayOrDeepseekKey) {
+            try {
+                result = await callDeepseekDirect(systemPrompt, userPrompt, options);
+            } catch (dsErr) {
+                if (options?.signal?.aborted) throw dsErr;
+                console.warn(`⚠️ [useAgentLlm:${roleTag}] DeepSeek/中转站 调用异常 (${dsErr.message})，正在降级到智谱 GLM:`, dsErr);
+                result = await callZhipuDirect(systemPrompt, userPrompt, options);
+            }
+        } else if (provider === 'ollama') {
             try {
                 result = await callOllamaDirect(systemPrompt, userPrompt, options);
             } catch (ollamaErr) {
+                if (options?.signal?.aborted) throw ollamaErr;
                 if (zhipuKey) {
                     console.warn(`⚠️ [useAgentLlm:${roleTag}] Ollama 调用异常 (${ollamaErr.message})，正在尝试降级到智谱 GLM:`, ollamaErr);
                     result = await callZhipuDirect(systemPrompt, userPrompt, options);
@@ -213,6 +450,7 @@ export function useAgentLlm(roleTag: string = 'AI智能体'): UseAgentLlmReturn 
                 try {
                     result = await callZhipuDirect(systemPrompt, userPrompt, options);
                 } catch (zhipuErr) {
+                    if (options?.signal?.aborted) throw zhipuErr;
                     console.warn(`⚠️ [useAgentLlm:${roleTag}] 智谱模型调用异常 (${zhipuErr.message})，正在尝试降级到本地 Ollama:`, zhipuErr);
                     result = await callOllamaDirect(systemPrompt, userPrompt, options);
                 }
@@ -309,6 +547,7 @@ export function useAgentLlm(roleTag: string = 'AI智能体'): UseAgentLlmReturn 
         callModelApi,
         callZhipuDirect,
         callOllamaDirect,
+        callDeepseekDirect,
         parseModelJson,
         cleanJsonOutput,
         getOllamaBaseUrl,

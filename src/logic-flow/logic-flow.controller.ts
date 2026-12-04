@@ -1,7 +1,9 @@
-import { Controller, Get, Post, Body, Patch, Param, Delete, Query, BadRequestException, Req } from '@nestjs/common';
+import { Controller, Get, Post, Body, Patch, Param, Delete, Query, BadRequestException, Req, Res } from '@nestjs/common';
+import { Request, Response } from 'express';
 import { LogicFlowService } from './logic-flow.service';
 import { CreateLogicFlowDto } from './dto/create-logic-flow.dto';
 import { UpdateLogicFlowDto } from './dto/update-logic-flow.dto';
+import { GenerateWorkflowDto } from './dto/generate-workflow.dto';
 import { LogicFlow } from './entities/logic-flow.entity';
 
 @Controller('logic-flow')
@@ -141,5 +143,44 @@ export class LogicFlowController {
             { approved: Boolean(approved), comment },
             { userId: Number(userId), userName },
         );
+    }
+
+    /**
+     * ✨ AI 一句话生成审批流程图（SSE 流式推送 node / edge 到画布）
+     */
+    @Post('ai/generate/stream')
+    async generateAiWorkflowStream(@Body() dto: GenerateWorkflowDto, @Req() req: Request, @Res() res: Response) {
+        res.status(200);
+        res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-cache, no-transform');
+        res.setHeader('Connection', 'keep-alive');
+        res.setHeader('X-Accel-Buffering', 'no');
+        res.flushHeaders?.();
+
+        let aborted = false;
+        req.on('close', () => {
+            aborted = true;
+        });
+
+        const emit = (eventName: string, payload: any) => {
+            if (aborted || res.writableEnded) return;
+            res.write(`event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`);
+        };
+
+        try {
+            await this.logicFlowService.generateWorkflowStream(dto, emit, () => aborted);
+        } finally {
+            if (!res.writableEnded) {
+                res.end();
+            }
+        }
+    }
+
+    /**
+     * ✨ 一键 DAG 拓扑分层自动排版
+     */
+    @Post('ai/auto-layout')
+    autoLayout(@Body() body: { graphData: { nodes?: any[]; edges?: any[] }; edgeType?: 'bezier' | 'polyline' | 'line' }) {
+        return this.logicFlowService.autoLayoutWorkflow(body?.graphData || {}, body?.edgeType || 'bezier');
     }
 }

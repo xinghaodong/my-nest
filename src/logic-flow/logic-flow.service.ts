@@ -3,10 +3,13 @@ import { CreateLogicFlowDto } from './dto/create-logic-flow.dto';
 import { UpdateLogicFlowDto } from './dto/update-logic-flow.dto';
 import { InjectRepository } from '@nestjs/typeorm';
 import { LogicFlow } from './entities/logic-flow.entity';
-import { Repository, Brackets } from 'typeorm';
+import { Repository, Brackets, DataSource } from 'typeorm';
 import { FormDesign } from '../form-design/entities/form-design.entity';
 import { ApprovalInstance } from './entities/approval-instance.entity';
 import { Menu } from '../menus/entities/menu.entity';
+import { InternalUser } from '../internalusers/entities/internaluser.entity';
+import { Role } from '../role/entities/role.entity';
+import { OrgManagement } from '../systemSetting/org-management/entities/org-management.entity';
 import { InternalusersService } from '../internalusers/internalusers.service';
 import { AgentFlowService } from '../agent-flow/agent-flow.service';
 import { RedisService } from '../common/redis/redis.service';
@@ -18,6 +21,14 @@ import {
     validateApproverRuleForNode,
 } from './logic-flow-approver.resolver';
 import { NotificationService } from '../notification/notification.service';
+import {
+    delayForStream,
+    generateWorkflowWithAi,
+    layoutWorkflowGraph,
+    WorkflowAiContext,
+    WorkflowFormFieldContext,
+} from './logic-flow-ai';
+import { GenerateWorkflowDto } from './dto/generate-workflow.dto';
 /**
  * 流程流转执行结果（严格类型定义，杜绝模糊 null 歧义与文本猜测）
  */
@@ -53,6 +64,8 @@ export class LogicFlowService implements OnModuleInit {
         private readonly notificationService?: NotificationService,
         @Optional()
         private readonly redisService?: RedisService,
+        @Optional()
+        private readonly dataSource?: DataSource,
     ) {}
 
     async onModuleInit(): Promise<void> {
@@ -1585,8 +1598,9 @@ export class LogicFlowService implements OnModuleInit {
 
         const nodeIds = new Set(nodes.map(n => n.id));
         const hasOutgoing = new Set<string>();
+        const outgoingCount = new Map<string, number>();
 
-        // 标记所有有出边的节点
+        // 标记所有有出边的节点并统计出边数量
         for (const edge of edges) {
             if (!nodeIds.has(edge.sourceNodeId)) {
                 errors.push(`边 ${edge.id} 的源节点 ${edge.sourceNodeId} 不存在`);
@@ -1595,13 +1609,18 @@ export class LogicFlowService implements OnModuleInit {
                 errors.push(`边 ${edge.id} 的目标节点 ${edge.targetNodeId} 不存在`);
             }
             hasOutgoing.add(edge.sourceNodeId);
+            outgoingCount.set(edge.sourceNodeId, (outgoingCount.get(edge.sourceNodeId) || 0) + 1);
         }
 
-        // 检查非结束节点（rect, ai-agent, start-node）是否有出边
+        // 检查非结束节点（rect, ai-agent, start-node）是否有出边，且禁止非网关节点多出边分叉
         for (const node of nodes) {
             const nodeTitle = node?.text?.value || node.id;
+            const outNum = outgoingCount.get(node.id) || 0;
             if ((node.type === 'rect' || node.type === 'ai-agent' || node.type === 'start-node') && !hasOutgoing.has(node.id)) {
                 errors.push(`节点【${nodeTitle}】没有连接后续节点，请检查流程完整性`);
+            }
+            if ((node.type === 'rect' || node.type === 'ai-agent' || node.type === 'start-node') && outNum > 1) {
+                errors.push(`普通节点【${nodeTitle}】仅允许 1 条出边（当前 ${outNum} 条），多分支条件判断必须经由“条件网关(diamond)”分流`);
             }
             if (node.type === 'end-node' && hasOutgoing.has(node.id)) {
                 errors.push(`结束节点【${nodeTitle}】不能再连接后续节点`);
@@ -1948,5 +1967,248 @@ export class LogicFlowService implements OnModuleInit {
         });
 
         return savedInstance;
+    }
+
+    private extractFormFieldsForAi(schema: any): WorkflowFormFieldContext[] {
+        const containerTypes = new Set(['grid', 'card', 'tabs', 'collapse', 'divider', 'subform', 'table']);
+        const fields: WorkflowFormFieldContext[] = [];
+        const traverse = (items: any) => {
+            if (!Array.isArray(items)) return;
+            for (const item of items) {
+                if (!item || typeof item !== 'object') continue;
+                const isContainer = containerTypes.has(String(item.type || ''));
+                if (!isContainer && item.id) {
+                    fields.push({
+                        id: String(item.id),
+                        label: String(item.props?.label || item.label || item.id),
+                        type: item.type,
+                        isOrgField: Boolean(
+                            item.props?.defaultCurrentOrg || String(item.props?.apiUrl || '').includes('/orgManagement'),
+                        ),
+                        isUserField: Boolean(
+                            item.props?.defaultCurrentUser || String(item.props?.apiUrl || '').includes('/internalusers'),
+                        ),
+                    });
+                }
+                if (item.slots && typeof item.slots === 'object') {
+                    Object.values(item.slots).forEach(slotList => traverse(slotList));
+                }
+                if (Array.isArray(item.props?.columns)) {
+                    item.props.columns.forEach((col: any) => traverse(col?.list));
+                }
+                if (Array.isArray(item.list)) {
+                    traverse(item.list);
+                }
+            }
+        };
+        traverse(schema);
+        return fields;
+    }
+
+    private async buildWorkflowAiContext(formId?: number | null): Promise<WorkflowAiContext> {
+        let formName = '';
+        let formFields: WorkflowFormFieldContext[] = [];
+        if (formId && Number(formId) > 0) {
+            const form = await this.formRepo.findOne({ where: { id: Number(formId) } });
+            if (form) {
+                formName = form.name || '';
+                try {
+                    const parsedSchema = typeof form.schema === 'string' ? JSON.parse(form.schema) : form.schema;
+                    formFields = this.extractFormFieldsForAi(parsedSchema);
+                } catch {
+                    formFields = [];
+                }
+            }
+        }
+
+        let users: Array<{ id: number; name: string; username?: string }> = [];
+        let roles: Array<{ id: number; name: string }> = [];
+        let orgs: Array<{ organid: number; organame: string; hasLeader: boolean }> = [];
+
+        if (this.dataSource) {
+            try {
+                const [uRows, rRows, oRows] = await Promise.all([
+                    this.dataSource.getRepository(InternalUser).find({ select: ['id', 'name', 'username'], take: 60 }),
+                    this.dataSource.getRepository(Role).find({ select: ['id', 'name'], take: 50 }),
+                    this.dataSource.getRepository(OrgManagement).find({ select: ['organid', 'organame', 'leaderUserId'], take: 60 }),
+                ]);
+                users = (uRows as any[]).map(u => ({
+                    id: Number(u.id),
+                    name: String(u.name || u.username || `用户${u.id}`),
+                    username: u.username,
+                }));
+                roles = (rRows as any[]).map(r => ({
+                    id: Number(r.id),
+                    name: String(r.name || ''),
+                }));
+                orgs = (oRows as any[]).map(o => ({
+                    organid: Number(o.organid),
+                    organame: String(o.organame || ''),
+                    hasLeader: Boolean(o.leaderUserId),
+                }));
+            } catch (err: any) {
+                this.logger.warn(`加载流程 AI 业务字典部分失败: ${err?.message || err}`);
+            }
+        }
+
+        return { formId: formId ? Number(formId) : null, formName, formFields, users, roles, orgs };
+    }
+
+    /**
+     * AI 一句话生成审批流程图（SSE 流式推送：think -> reset -> node* -> edge* -> done）
+     */
+    async generateWorkflowStream(
+        dto: GenerateWorkflowDto,
+        emit: (event: string, data: any) => void,
+        isAborted?: () => boolean,
+    ): Promise<void> {
+        try {
+            const hasExisting = Boolean(dto.currentGraph?.nodes?.length);
+            emit('think', {
+                type: 'think',
+                step: 'context',
+                message: dto.formId
+                    ? '正在读取关联表单字段、系统角色、组织部门与可用 AI 智能体...'
+                    : '正在加载系统角色、组织部门与可用 AI 智能体上下文...',
+            });
+
+            const ctx = await this.buildWorkflowAiContext(dto.formId);
+            if (isAborted?.()) return;
+
+            emit('think', {
+                type: 'think',
+                step: 'modeling',
+                message: hasExisting
+                    ? `已载入 ${ctx.roles.length} 个角色 / ${ctx.orgs.length} 个部门，开始流式推演增量调整方案...`
+                    : `已载入 ${ctx.roles.length} 个角色 / ${ctx.orgs.length} 个部门 / ${ctx.users.length} 位成员，大模型开始流式输出...`,
+            });
+
+            const abortController = new AbortController();
+            const abortCheckTimer = setInterval(() => {
+                if (isAborted?.()) abortController.abort();
+            }, 300);
+
+            let streamedNodeCount = 0;
+            let streamedEdgeCount = 0;
+
+            let result;
+            try {
+                result = await generateWorkflowWithAi(
+                    {
+                        prompt: dto.prompt,
+                        edgeType: dto.edgeType || 'bezier',
+                        currentGraph: dto.currentGraph,
+                        currentName: dto.currentName,
+                    },
+                    ctx,
+                    graphData => this.validateWorkflow(graphData),
+                    {
+                        signal: abortController.signal,
+                        onThink: (step, message) => {
+                            if (!isAborted?.()) {
+                                emit('think', { type: 'think', step, message });
+                            }
+                        },
+                        onToken: (delta, accumulated) => {
+                            if (!isAborted?.()) {
+                                emit('token', {
+                                    type: 'token',
+                                    delta,
+                                    length: accumulated.length,
+                                });
+                            }
+                        },
+                        onAttemptStart: (_attempt, meta) => {
+                            if (isAborted?.()) return;
+                            streamedNodeCount = 0;
+                            streamedEdgeCount = 0;
+                            emit('reset', {
+                                type: 'reset',
+                                name: meta?.name || '',
+                                edgeType: dto.edgeType || 'bezier',
+                                nodeCount: 0,
+                                edgeCount: 0,
+                            });
+                        },
+                        onStreamNode: (node, index) => {
+                            if (isAborted?.()) return;
+                            streamedNodeCount++;
+                            emit('node', {
+                                type: 'node',
+                                index,
+                                total: 0,
+                                node,
+                            });
+                        },
+                        onStreamEdge: (edge, index) => {
+                            if (isAborted?.()) return;
+                            streamedEdgeCount++;
+                            emit('edge', {
+                                type: 'edge',
+                                index,
+                                total: 0,
+                                edge,
+                            });
+                        },
+                    },
+                );
+            } finally {
+                clearInterval(abortCheckTimer);
+            }
+
+            if (isAborted?.()) return;
+
+            emit('think', {
+                type: 'think',
+                step: 'layout',
+                message: `模型流式输出完毕，已完成 DAG 分层自动对齐与强校验（${result.orderedNodes.length} 节点 / ${result.orderedEdges.length} 连线）`,
+            });
+
+            // 兜底：若大模型未在流式阶段触发增量画布（如非流式降级路径），直接补齐画布节点与边
+            if (streamedNodeCount === 0) {
+                emit('reset', {
+                    type: 'reset',
+                    name: result.name,
+                    description: result.description,
+                    edgeType: result.edgeType,
+                    nodeCount: result.orderedNodes.length,
+                    edgeCount: result.orderedEdges.length,
+                });
+                for (let i = 0; i < result.orderedNodes.length; i++) {
+                    if (isAborted?.()) return;
+                    emit('node', { type: 'node', index: i, total: result.orderedNodes.length, node: result.orderedNodes[i] });
+                }
+                for (let i = 0; i < result.orderedEdges.length; i++) {
+                    if (isAborted?.()) return;
+                    emit('edge', { type: 'edge', index: i, total: result.orderedEdges.length, edge: result.orderedEdges[i] });
+                }
+            }
+
+            if (isAborted?.()) return;
+
+            emit('done', {
+                type: 'done',
+                name: result.name,
+                description: result.description,
+                edgeType: result.edgeType,
+                graphData: result.graphData,
+                validationPassed: true,
+            });
+        } catch (err: any) {
+            if (!isAborted?.()) {
+                emit('error', {
+                    type: 'error',
+                    message: err?.message || 'AI 生成流程图失败',
+                });
+            }
+        }
+    }
+
+    /**
+     * 对画布现有流程图执行一键 DAG 分层拓扑排版
+     */
+    autoLayoutWorkflow(graphData: { nodes?: any[]; edges?: any[] }, edgeType: 'bezier' | 'polyline' | 'line' = 'bezier') {
+        const laidOut = layoutWorkflowGraph(graphData || {}, edgeType);
+        return laidOut.graphData;
     }
 }
