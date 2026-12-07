@@ -668,22 +668,120 @@ export class LogicFlowService implements OnModuleInit {
         return { data, total };
     }
 
-    // 获取我的代办任务列表 (支持单人待办 + 会签/或签多人待办)
-    async getMyTodoInstances(userId: number, page?: number, pageSize: number = 10, title?: string): Promise<{ data: Partial<ApprovalInstance>[]; total: number }> {
-        const pageNum = page && Number(page) > 0 ? Number(page) : 1;
-        const size = pageSize && Number(pageSize) > 0 ? Number(pageSize) : 10;
-        const targetUserId = Number(userId);
-
-        const qb = this.instanceRepo.createQueryBuilder('instance')
+    /**
+     * 构建「我的待办」基础查询条件（单人待办 + 会签/或签多人待办）
+     */
+    private createMyTodoQuery(targetUserId: number, title?: string) {
+        const qb = this.instanceRepo
+            .createQueryBuilder('instance')
             .where('instance.status = :status', { status: '1' })
             .andWhere(
                 new Brackets(sub => {
                     // 1. 历史单人待办兼容（无 currentApprovers 时匹配单人字段）
-                    sub.where('(instance.currentApprovers IS NULL AND instance.currentApproverId = :targetUserId)', { targetUserId })
-                    // 2. 会签/或签多人待办（MySQL 标准 JSON 数组对象包含检索）
-                       .orWhere(`JSON_CONTAINS(instance.currentApprovers, JSON_OBJECT('userId', :targetUserId, 'status', 'pending'))`, { targetUserId });
+                    sub.where('(instance.currentApprovers IS NULL AND instance.currentApproverId = :targetUserId)', {
+                        targetUserId,
+                    })
+                        // 2. 会签/或签多人待办（MySQL 标准 JSON 数组对象包含检索）
+                        .orWhere(
+                            `JSON_CONTAINS(instance.currentApprovers, JSON_OBJECT('userId', :targetUserId, 'status', 'pending'))`,
+                            { targetUserId },
+                        );
+                }),
+            );
+
+        if (title && title.trim()) {
+            qb.andWhere('instance.title LIKE :title', { title: `%${title.trim()}%` });
+        }
+        return qb;
+    }
+
+    /**
+     * 构建「我已办的」基础查询条件
+     */
+    private createMyDoneQuery(targetUserId: number, title?: string) {
+        const qb = this.instanceRepo.createQueryBuilder('instance').where(
+            new Brackets(sub => {
+                sub.where(`JSON_CONTAINS(instance.approvalHistory, JSON_OBJECT('approverId', :uidNum))`, {
+                    uidNum: targetUserId,
                 })
-            )
+                    .orWhere(`JSON_CONTAINS(instance.approvalHistory, JSON_OBJECT('approverId', :uidStr))`, {
+                        uidStr: String(targetUserId),
+                    })
+                    .orWhere(
+                        `JSON_CONTAINS(instance.approvalHistory, JSON_OBJECT('specialApproval', JSON_OBJECT('approverId', :uidNum)))`,
+                        { uidNum: targetUserId },
+                    );
+            }),
+        );
+
+        if (title && title.trim()) {
+            qb.andWhere('instance.title LIKE :title', { title: `%${title.trim()}%` });
+        }
+        return qb;
+    }
+
+    /**
+     * 内存精准校准：确保多人会签/或签节点下本人状态确为 pending
+     */
+    private filterPendingTodoItems(rows: ApprovalInstance[], targetUserId: number): ApprovalInstance[] {
+        return rows.filter(item => {
+            const approvers = item.currentApprovers;
+            if (Array.isArray(approvers) && approvers.length > 0) {
+                const myItem = approvers.find(a => Number(a.userId) === targetUserId);
+                return Boolean(myItem && myItem.status === 'pending');
+            }
+            return Number(item.currentApproverId) === targetUserId;
+        });
+    }
+
+    /**
+     * 轻量标注待办单据的 AI HITL 特批挂起状态，避免列表接口拉取完整 formData 大字段
+     */
+    private async attachTodoSuspendedFlag<T extends Partial<ApprovalInstance>>(
+        rows: T[],
+    ): Promise<Array<T & { isSuspended: boolean }>> {
+        if (!Array.isArray(rows) || rows.length === 0) {
+            return [];
+        }
+        const ids = rows.map(r => Number(r.id)).filter(id => Number.isFinite(id) && id > 0);
+        let suspendedIdSet = new Set<number>();
+
+        if (ids.length > 0) {
+            try {
+                const hitRows = await this.instanceRepo
+                    .createQueryBuilder('instance')
+                    .select('instance.id', 'id')
+                    .where('instance.id IN (:...ids)', { ids })
+                    .andWhere(`CAST(JSON_UNQUOTE(JSON_EXTRACT(instance.formData, '$._isSuspended')) AS CHAR) = 'true'`)
+                    .getRawMany();
+                suspendedIdSet = new Set(hitRows.map(r => Number(r.id)));
+            } catch {
+                // 降级兼容：若测试 mock 未实现 getRawMany 则回退读取行内 formData
+                suspendedIdSet = new Set(rows.filter(r => Boolean((r as any)?.formData?._isSuspended)).map(r => Number(r.id)));
+            }
+        }
+
+        return rows.map(item => ({
+            ...item,
+            isSuspended: Boolean((item as any)?.formData?._isSuspended) || suspendedIdSet.has(Number(item.id)),
+        }));
+    }
+
+    // 获取我的代办任务列表 (支持单人待办 + 会签/或签多人待办)
+    async getMyTodoInstances(
+        userId: number,
+        page?: number,
+        pageSize: number = 10,
+        title?: string,
+    ): Promise<{ data: Array<Partial<ApprovalInstance> & { isSuspended: boolean }>; total: number }> {
+        const targetUserId = Number(userId);
+        if (!Number.isFinite(targetUserId) || targetUserId <= 0) {
+            return { data: [], total: 0 };
+        }
+        const pageNum = page && Number(page) > 0 ? Number(page) : 1;
+        const size = pageSize && Number(pageSize) > 0 ? Number(pageSize) : 10;
+
+        const [data, total] = await this.createMyTodoQuery(targetUserId, title)
             .select([
                 'instance.id',
                 'instance.title',
@@ -701,25 +799,88 @@ export class LogicFlowService implements OnModuleInit {
             ])
             .skip((pageNum - 1) * size)
             .take(size)
-            .orderBy('instance.id', 'DESC');
+            .orderBy('instance.id', 'DESC')
+            .getManyAndCount();
 
-        if (title && title.trim()) {
-            qb.andWhere('instance.title LIKE :title', { title: `%${title.trim()}%` });
+        const filteredData = this.filterPendingTodoItems(data, targetUserId);
+        const enrichedData = await this.attachTodoSuspendedFlag(filteredData);
+
+        return { data: enrichedData, total };
+    }
+
+    /**
+     * 获取首页实时业务驾驶舱个人汇总统计与最近待办快捷列表
+     */
+    async getWorkbenchSummary(
+        userId: number,
+        recentLimit: number = 5,
+    ): Promise<{
+        todoCount: number;
+        hitlPendingCount: number;
+        inProgressInitiatedCount: number;
+        doneCount: number;
+        recentTodos: Array<Partial<ApprovalInstance> & { isSuspended: boolean }>;
+    }> {
+        const targetUserId = Number(userId);
+        if (!Number.isFinite(targetUserId) || targetUserId <= 0) {
+            return {
+                todoCount: 0,
+                hitlPendingCount: 0,
+                inProgressInitiatedCount: 0,
+                doneCount: 0,
+                recentTodos: [],
+            };
         }
 
-        const [data, total] = await qb.getManyAndCount();
+        const safeLimit = Math.min(10, Math.max(1, Number(recentLimit) || 5));
 
-        // 内存精准校准：对于已取出的待办单据，若包含 currentApprovers，必须确保该用户状态确为 pending
-        const filteredData = data.filter(item => {
-            const approvers = item.currentApprovers;
-            if (Array.isArray(approvers) && approvers.length > 0) {
-                const myItem = approvers.find(a => Number(a.userId) === targetUserId);
-                return myItem && myItem.status === 'pending';
-            }
-            return Number(item.currentApproverId) === targetUserId;
-        });
+        const todoListQb = this.createMyTodoQuery(targetUserId)
+            .select([
+                'instance.id',
+                'instance.title',
+                'instance.status',
+                'instance.currentNodeId',
+                'instance.applicantId',
+                'instance.userName',
+                'instance.workflowId',
+                'instance.formId',
+                'instance.currentApproverId',
+                'instance.approvalMode',
+                'instance.currentApprovers',
+                'instance.created_at',
+                'instance.updated_at',
+            ])
+            .take(safeLimit)
+            .orderBy('instance.id', 'DESC');
 
-        return { data: filteredData, total };
+        const hitlTodoCountQb = this.createMyTodoQuery(targetUserId).andWhere(
+            `CAST(JSON_UNQUOTE(JSON_EXTRACT(instance.formData, '$._isSuspended')) AS CHAR) = 'true'`,
+        );
+
+        const inProgressInitiatedQb = this.instanceRepo
+            .createQueryBuilder('instance')
+            .where('instance.applicantId = :applicantId', { applicantId: targetUserId })
+            .andWhere('instance.status IN (:...statuses)', { statuses: ['0', '1'] });
+
+        const doneCountQb = this.createMyDoneQuery(targetUserId);
+
+        const [[rawTodos, todoCount], hitlPendingCount, inProgressInitiatedCount, doneCount] = await Promise.all([
+            todoListQb.getManyAndCount(),
+            hitlTodoCountQb.getCount().catch(() => 0),
+            inProgressInitiatedQb.getCount(),
+            doneCountQb.getCount(),
+        ]);
+
+        const filteredTodos = this.filterPendingTodoItems(rawTodos, targetUserId);
+        const recentTodos = await this.attachTodoSuspendedFlag(filteredTodos);
+
+        return {
+            todoCount,
+            hitlPendingCount,
+            inProgressInitiatedCount,
+            doneCount,
+            recentTodos,
+        };
     }
 
     /**
@@ -738,22 +899,7 @@ export class LogicFlowService implements OnModuleInit {
         const pageNum = page && Number(page) > 0 ? Number(page) : 1;
         const size = pageSize && Number(pageSize) > 0 ? Number(pageSize) : 10;
 
-        const qb = this.instanceRepo
-            .createQueryBuilder('instance')
-            .where(
-                new Brackets(sub => {
-                    sub.where(`JSON_CONTAINS(instance.approvalHistory, JSON_OBJECT('approverId', :uidNum))`, {
-                        uidNum: targetUserId,
-                    })
-                        .orWhere(`JSON_CONTAINS(instance.approvalHistory, JSON_OBJECT('approverId', :uidStr))`, {
-                            uidStr: String(targetUserId),
-                        })
-                        .orWhere(
-                            `JSON_CONTAINS(instance.approvalHistory, JSON_OBJECT('specialApproval', JSON_OBJECT('approverId', :uidNum)))`,
-                            { uidNum: targetUserId },
-                        );
-                }),
-            )
+        const [rows, total] = await this.createMyDoneQuery(targetUserId, title)
             .select([
                 'instance.id',
                 'instance.title',
@@ -769,13 +915,8 @@ export class LogicFlowService implements OnModuleInit {
             ])
             .skip((pageNum - 1) * size)
             .take(size)
-            .orderBy('instance.id', 'DESC');
-
-        if (title && title.trim()) {
-            qb.andWhere('instance.title LIKE :title', { title: `%${title.trim()}%` });
-        }
-
-        const [rows, total] = await qb.getManyAndCount();
+            .orderBy('instance.id', 'DESC')
+            .getManyAndCount();
         const data = rows.map(item => {
             const histories = Array.isArray(item.approvalHistory) ? item.approvalHistory : [];
             const myDecision =

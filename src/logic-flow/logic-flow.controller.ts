@@ -67,6 +67,16 @@ export class LogicFlowController {
         return this.logicFlowService.getMyTodoInstances(Number(userId || req?.user?.userId), page, pageSize, title);
     }
 
+    // 首页实时业务驾驶舱个人统计与最近待办
+    @Get('workbenchSummary')
+    workbenchSummary(
+        @Req() req: any,
+        @Query('userId') userId?: number,
+        @Query('limit') limit?: number,
+    ) {
+        return this.logicFlowService.getWorkbenchSummary(Number(req?.user?.userId || userId), Number(limit || 5));
+    }
+
     // 我的已办历史列表
     @Get('getMyDoneInstances')
     getMyDoneInstances(
