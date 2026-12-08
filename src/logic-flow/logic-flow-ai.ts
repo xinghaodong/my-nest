@@ -1,6 +1,6 @@
 import { Logger } from '@nestjs/common';
 import { AGENT_ROLES, normalizeAgentRole } from '../agent-flow/core/agent-roles.constant';
-import { useAgentLlm } from '../agent-flow/core/use-agent-llm';
+import { useAgentLlm } from '../common/llm/use-agent-llm';
 import { extractApproverRuleFromNode } from './logic-flow-approver.resolver';
 
 const logger = new Logger('LogicFlowAi');

@@ -2,7 +2,7 @@ import { StateGraph, START, END } from '@langchain/langgraph';
 import { BudgetControlAnnotation, BudgetControlState } from './budget-control.state';
 import { IAgentGraph, AgentRunInput, BaseAuditResult } from '../../../core/base-agent.interface';
 import { AGENT_ROLES } from '../../../core/agent-roles.constant';
-import { useAgentLlm } from '../../../core/use-agent-llm';
+import { useAgentLlm } from '../../../../common/llm/use-agent-llm';
 
 /**
  * 💰 财务领域第二个 Agent：部门预算与额度管控专员 (LangGraph 状态图 + useAgentLlm 统一驱动)

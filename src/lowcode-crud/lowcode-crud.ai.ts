@@ -1,5 +1,5 @@
 import { Logger } from '@nestjs/common';
-import { useAgentLlm } from '../agent-flow/core/use-agent-llm';
+import { useAgentLlm } from '../common/llm/use-agent-llm';
 import {
     FIELD_KEY_REGEX,
     FieldDataType,
@@ -44,7 +44,6 @@ const SYSTEM_PROMPT = `你是一位资深企业级低代码平台架构师与数
       "placeholder": "请输入资产名称",
       "span": 12,
       "tag": true,
-      "width": 140,
       "group": "可选，分组名称（仅在分组卡片 card 或标签页 tabs 布局下填写）",
       "apiUrl": "可选，仅在关联系统接口时填写",
       "defaultCurrentUser": false,

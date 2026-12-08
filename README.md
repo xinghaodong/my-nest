@@ -1,78 +1,172 @@
-<p align="center">
-  <a href="http://nestjs.com/" target="blank"><img src="https://nestjs.com/img/logo-small.svg" width="120" alt="Nest Logo" /></a>
-</p>
+<div align="center">
 
-[circleci-image]: https://img.shields.io/circleci/build/github/nestjs/nest/master?token=abc123def456
-[circleci-url]: https://circleci.com/gh/nestjs/nest
+# Enterprise AI Workflow & Low-Code Platform (Backend)
 
-    <p align="center">
+**基于 NestJS + TypeScript + TypeORM + Redis + LangGraph 构建的企业级 AI 智能审批流与零代码低代码服务端**
 
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/v/@nestjs/core.svg" alt="NPM Version" /></a>
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/l/@nestjs/core.svg" alt="Package License" /></a>
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/dm/@nestjs/common.svg" alt="NPM Downloads" /></a>
-<a href="https://circleci.com/gh/nestjs/nest" target="_blank"><img src="https://img.shields.io/circleci/build/github/nestjs/nest/master" alt="CircleCI" /></a>
-<a href="https://coveralls.io/github/nestjs/nest?branch=master" target="_blank"><img src="https://coveralls.io/repos/github/nestjs/nest/badge.svg?branch=master#9" alt="Coverage" /></a>
-<a href="https://discord.gg/G7Qnnhy" target="_blank"><img src="https://img.shields.io/badge/discord-online-brightgreen.svg" alt="Discord"/></a>
-<a href="https://opencollective.com/nest#backer" target="_blank"><img src="https://opencollective.com/nest/backers/badge.svg" alt="Backers on Open Collective" /></a>
-<a href="https://opencollective.com/nest#sponsor" target="_blank"><img src="https://opencollective.com/nest/sponsors/badge.svg" alt="Sponsors on Open Collective" /></a>
-<a href="https://paypal.me/kamilmysliwiec" target="_blank"><img src="https://img.shields.io/badge/Donate-PayPal-ff3f59.svg" alt="Donate us"/></a>
-<a href="https://opencollective.com/nest#sponsor"  target="_blank"><img src="https://img.shields.io/badge/Support%20us-Open%20Collective-41B883.svg" alt="Support us"></a>
-<a href="https://twitter.com/nestframework" target="_blank"><img src="https://img.shields.io/twitter/follow/nestframework.svg?style=social&label=Follow" alt="Follow us on Twitter"></a>
+[![NestJS](https://img.shields.io/badge/NestJS-10.x-E0234E?logo=nestjs&logoColor=white)](https://nestjs.com/)
+[![TypeScript](https://img.shields.io/badge/TypeScript-5.x-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
+[![LangGraph](https://img.shields.io/badge/LangGraph-1.x-1C3C3C)](https://langchain-ai.github.io/langgraphjs/)
+[![TypeORM](https://img.shields.io/badge/TypeORM-0.3.x-FE0902)](https://typeorm.io/)
+[![MySQL](https://img.shields.io/badge/MySQL-8.x-4479A1?logo=mysql&logoColor=white)](https://www.mysql.com/)
+[![Redis](https://img.shields.io/badge/Redis-ioredis-DC382D?logo=redis&logoColor=white)](https://redis.io/)
 
-</p>
+配套前端仓库：**[vue-vite (Vue 3 + Vite + Element Plus + LogicFlow)](https://github.com/xinghaodong/vue-vite)**
 
-## Description
+</div>
 
-📝 项目描述
-这是一个基于 NestJS 的 Node.js 后端服务框架，采用 TypeScript 编写，旨在构建高效、可扩展的服务器端应用程序。该项目已经配置了基础依赖与开发工具链，支持快速启动、热重载等现代开发流程。
+---
 
-已实现的核心功能模块包括：
+## 📖 项目简介 (Overview)
 
-- 用户认证与授权系统 (Auth Module)
-- 内部用户管理 (InternalUsers Module)
-- 菜单权限管理 (Menus Module)
-- 角色权限控制 (Role Module)
-- 组织架构管理 (OrgManagement Module)
-- 文件上传与管理 (FileList Module)
-- 流程审批系统 (ProcessApproval Module) (待完善)
-- AI 对话集成 (AI-Com Module，支持本地模型如 Ollama 和云端服务(是接入了阿里千问的API))
+这是一个面向真实企业业务场景的全栈后端服务，聚焦于 **「AI 低代码生成（设计态 Copilot）」** 与 **「AI Agent 人机协同审批引擎（运行态 LangGraph）」** 的深度融合，并提供完整可落地的企业基础架构能力：
 
-⚡ 技术特性
+- **设计态 AI 一句话生成**：自然语言直接流式生成低代码 CRUD 业务台账元数据（IR）及 LogicFlow 审批流程图拓扑。
+- **运行态 LangGraph 多智能体审批**：工作流运行至 `ai-agent` 节点时自动调度领域智能体（发票验真查重、预算管控、并行合议），并在触发合规红线时通过 LangGraph `interrupt()` 挂起等待人工特批（Human-in-the-Loop）恢复流转。
+- **企业级安全与治理底座**：JWT 双 Token + Redis 白名单认证、行级 RBAC 数据权限隔离（`DataScope`）、全局 SSE 实时站内信通道、表驱动全局操作审计日志（`AuditLog`）。
 
-🔐 完整的认证授权
+---
 
-- 基于 JWT 的身份验证
-- 细粒度的 RBAC 权限控制
-- 双Token支持 Token 刷新机制
+## 🏗 核心架构与 AI 能力边界
 
-🏗 模块化架构
+系统按 **“统一大模型通信层 → 设计态 Copilot → 运行态 Agent 编排”** 清晰分层，避免过度设计：
 
-- 基于 Nest 的模块系统，实现业务逻辑解耦
-- 统一的响应拦截器和异常过滤器
-- 全局中间件支持（如日期格式化）
+```mermaid
+flowchart TB
+    Llm["统一模型网关 src/common/llm/use-agent-llm.ts<br/>DeepSeek / 智谱 GLM / Ollama · SSE 流式 · 自动降级与 JSON 修复"]
 
-🔧 开发体验优化
+    subgraph DesignTime["设计态 AI Copilot (单轮结构化输出 + 确定性校验)"]
+        CrudAi["AI 生成低代码 CRUD<br/>src/lowcode-crud/lowcode-crud.ai.ts"]
+        FlowAi["AI 生成审批流程图<br/>src/logic-flow/logic-flow-ai.ts"]
+    end
 
-- 支持 start:dev 热重载模式
-- 完整的 TypeScript 类型支持
-- 规范的代码风格配置（ESLint + Prettier）
-- 内置日志和异常处理机制
+    subgraph Runtime["运行态引擎与智能体编排"]
+        LogicEngine["LogicFlow 审批引擎<br/>动态选人 · 会签/或签 · 撤回/催办 · 驾驶舱"]
+        LangGraph["AgentFlow (LangGraph StateGraph)<br/>工具核验 · 并行合议 · HITL interrupt/resume"]
+    end
 
-🗄 数据持久化
+    Llm --> CrudAi
+    Llm --> FlowAi
+    Llm --> LangGraph
+    LogicEngine -->|流转至 ai-agent 节点| LangGraph
+```
 
-- 集成 TypeORM，MYSQL 数据库
-- 文件上传和静态资源服务
-- 实体关系映射的最佳实践
+---
 
-🚀 部署就绪
+## ✨ 已实现核心模块
 
-- Docker 容器化支持(待完善)
-- 环境配置分离（development/production）
-- 提供 start:prod 生产环境构建和运行方案
+### 1. AI 低代码 CRUD 与动态表单引擎 (`lowcode-crud` / `form-design`)
+- **单一元数据 IR 驱动**：AI 流式生成 `fieldsIr`、`tableConfig`、`uiConfig`，自动校验并与表单设计器 (`FormDesign`) 双向同步。
+- **运行态台账引擎**：支持动态字段 JSON 白名单检索、服务端字典/格式规则校验（`field-rules.registry.ts`）、一键发布至系统菜单及记录级审批流绑定。
 
-🔌 扩展能力
+### 2. 智能审批工作流与 LangGraph HITL (`logic-flow` / `agent-flow`)
+- **流程模板与 AI Copilot**：支持 SSE 流式生成 `start-node` / `diamond` 条件分支 / `rect` 审批节点 / `ai-agent` / `end-node` 并执行 DAG 拓扑分层自动布局。
+- **完备审批流转**：支持动态选人解析（指定人 / 角色 / 部门负责人 / 表单字段）、多人会签/或签、发起人**撤回**、**催办**（防刷冷却）、**我的待办 / 我已办的 / 我发起的**与首页驾驶舱聚合接口（`GET /logic-flow/workbenchSummary`）。
+- **LangGraph 智能体协同**：内置财务发票验真查重、预算控制、并行合议审查等 `StateGraph`，支持通过 `interrupt()` 挂起并在人工特批（`POST /logic-flow/resume-ai`）后恢复下游流转。
 
-- AI 模型集成（支持本地Ollama需要先在本地下载模型文件，如 Llama3.1,deepseek等开源模型文件）
-  等）
-- 支持文件上传和静态资源服务
-- 可轻松扩展更多第三方服务集成
+### 3. 企业权限、数据范围与审计体系 (`auth` / `common/data-scope` / `audit-log`)
+- **认证与授权**：JWT + RefreshToken 双令牌、Redis Token 白名单（支持主动退出失效）、菜单与按钮级 RBAC 权限控制。
+- **行级数据权限（`DataScopeService`）**：支持角色数据范围（全部 / 本部门及以下 / 仅本部门 / 仅本人）自动注入 TypeORM `QueryBuilder`，结合部门树与 Redis 缓存实现业务台账隔离与越权拦截。
+- **全局操作审计日志（`AuditLogModule`）**：基于 `@AuditLog(...)` 装饰器 + 全局 `AuditLogInterceptor`，覆盖认证登录/退出（含失败记录与密码脱敏）、系统设置（用户/角色/资源/组织/字典）、动态表单、低代码工厂与台账、流程设计与审批流转，表驱动自动关联目标业务名称。
+
+### 4. 实时推送与扩展业务模块
+- **SSE 实时站内信（`notification`）**：基于用户维度的长连接推流 + 25s 心跳保活，支持新待办、特批挂起、审批通过/驳回、流程撤回与催办实时送达。
+- **多模型 AI 助手与扩展能力**：AI 对话/PDF RAG（ChromaDB + Ollama/OpenAI 兼容接口，`ai-com`）、实景三维重建与 Cesium 航线管理（`cesium` / `reconstruction`）、文件上传（`filelist`）等。
+
+---
+
+## 📁 目录结构
+
+```text
+src/
+├── common/
+│   ├── llm/                 # 统一大模型调用层 (DeepSeek / 智谱 / Ollama 多通道与流式解析)
+│   ├── data-scope/          # 全局 RBAC 行级数据权限解析与 SQL 过滤注入
+│   ├── dto/ & services/     # 通用分页 DTO 与 BaseService 检索引擎
+│   ├── guards/              # 限流守卫 RateLimitGuard
+│   └── redis/               # Redis 客户端封装
+├── audit-log/               # 全局操作审计日志 (@AuditLog + 拦截器 + 管理员检索)
+├── auth/                    # JWT 认证与 Redis 白名单退出机制
+├── internalusers/           # 内部用户管理
+├── role/                    # 角色与数据范围、菜单权限分配
+├── menus/                   # 菜单与按钮资源管理
+├── systemSetting/
+│   ├── org-management/      # 组织架构树与部门负责人管理
+│   └── dict/                # 全局数据字典类型与字典项管理
+├── form-design/             # 动态表单模板管理
+├── lowcode-crud/            # AI 一句话生成低代码 CRUD 模块与运行态台账引擎
+├── logic-flow/              # LogicFlow 审批工作流引擎 & AI 流程图生成
+├── agent-flow/              # LangGraph 多智能体编排 (StateGraph + HITL)
+├── notification/            # SSE 实时站内信推送服务
+└── ai-com/                  # 通用 AI 对话、RAG 文档问答与语音模块
+```
+
+---
+
+## 🚀 快速开始
+
+### 环境要求
+- Node.js >= 18
+- MySQL 8.x
+- Redis（用于认证白名单、菜单与数据权限缓存）
+- 可选模型服务：DeepSeek / 智谱 GLM API Key，或本地 [Ollama](https://ollama.com/)
+
+### 1. 安装依赖
+
+```bash
+npm install
+```
+
+### 2. 配置环境变量
+
+在项目根目录创建 `.env.development`（参考以下变量，切勿将真实密钥提交到代码仓库）：
+
+```env
+PORT=3001
+HOST=0.0.0.0
+
+# 数据库与 Redis
+DB_HOST=127.0.0.1
+DB_PORT=3306
+DB_USERNAME=root
+DB_PASSWORD=<your-db-password>
+DB_DATABASE=<your-database-name>
+
+# JWT 双令牌配置
+JWT_SECRET=<your-jwt-secret>
+JWT_EXPIRES_IN=1h
+REFRESH_SECRET=<your-refresh-secret>
+REFRESH_EXPIRES_IN=7d
+
+# AI 模型路由配置 (zhipu | deepseek | ollama)
+MODEL_PROVIDER=deepseek
+DEEPSEEK_API_KEY=<your-deepseek-api-key>
+DEEPSEEK_BASE_URL=https://api.deepseek.com
+AI_DEEPSEEK_DEFAULT_MODEL=deepseek-chat
+
+# 备选：智谱 GLM / 本地 Ollama
+ZHIPU_API_KEY=<optional-zhipu-api-key>
+OLLAMA_HOST=http://127.0.0.1:11434
+AI_BD_DEFAULT_MODEL=gemma3:4b
+```
+
+### 3. 启动与验证
+
+```bash
+# 开发模式（热重载，默认端口 3001，全局路由前缀 /api）
+npm run start:dev
+
+# 构建与运行单元测试
+npm run build
+npm run test
+
+# 生产模式启动
+npm run start:prod
+```
+
+---
+
+## 🔗 相关链接
+
+- 前端项目地址：[https://github.com/xinghaodong/vue-vite](https://github.com/xinghaodong/vue-vite)
+- License：MIT / 仅供学习与架构交流参考

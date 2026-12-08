@@ -5,11 +5,13 @@ import { CreateLogicFlowDto } from './dto/create-logic-flow.dto';
 import { UpdateLogicFlowDto } from './dto/update-logic-flow.dto';
 import { GenerateWorkflowDto } from './dto/generate-workflow.dto';
 import { LogicFlow } from './entities/logic-flow.entity';
+import { AuditLog } from '../audit-log/audit-log.decorator';
 
 @Controller('logic-flow')
 export class LogicFlowController {
     constructor(private readonly logicFlowService: LogicFlowService) {}
 
+    @AuditLog({ module: '流程设计', action: '新增流程模板', bizLookup: 'logicFlow' })
     @Post('add')
     async create(@Body() createLogicFlowDto: CreateLogicFlowDto): Promise<LogicFlow> {
         return await this.logicFlowService.create(createLogicFlowDto);
@@ -25,17 +27,25 @@ export class LogicFlowController {
         return this.logicFlowService.findOne(+id);
     }
 
+    @AuditLog({ module: '流程设计', action: '修改流程模板', bizLookup: 'logicFlow' })
     @Post('update')
     update(@Body('id') id: number, @Body() createLogicFlowDto: CreateLogicFlowDto) {
         return this.logicFlowService.update(id, createLogicFlowDto);
     }
 
+    @AuditLog({ module: '流程设计', action: '删除流程模板', bizLookup: 'logicFlow' })
     @Post('remove')
     remove(@Body('id') id: number) {
         return this.logicFlowService.remove(+id);
     }
 
     // 保存发起的审批流程
+    @AuditLog({
+        module: '流程审批',
+        action: '发起审批流程',
+        targetIdKey: 'instanceId',
+        bizLookup: 'approvalInstance',
+    })
     @Post('startWorkflow')
     startWorkflow(@Body() body: { formId: number; formData: Record<string, any>; userId?: number; workflowId?: number }) {
         const { formId, formData, userId, workflowId } = body;
@@ -90,6 +100,7 @@ export class LogicFlowController {
     }
 
     // 发起人主动撤回未完结流程
+    @AuditLog({ module: '流程审批', action: '撤回审批流程', bizLookup: 'approvalInstance' })
     @Post('withdraw')
     withdraw(@Req() req: any, @Body() body: { id: number; reason?: string }) {
         if (!body?.id) throw new BadRequestException('审批实例 ID 不能为空');
@@ -101,6 +112,7 @@ export class LogicFlowController {
     }
 
     // 发起人一键催办当前审批人
+    @AuditLog({ module: '流程审批', action: '催办审批流程', bizLookup: 'approvalInstance' })
     @Post('urge')
     urge(@Req() req: any, @Body() body: { id: number; message?: string }) {
         if (!body?.id) throw new BadRequestException('审批实例 ID 不能为空');
@@ -118,6 +130,7 @@ export class LogicFlowController {
      * @param status: 审批状态
      * @param comment: 审批意见
      */
+    @AuditLog({ module: '流程审批', action: '审批处理', bizLookup: 'approvalInstance' })
     @Post('approve')
     approve(@Body() body: { id: number; userId: number; status: string; comment?: string }) {
         console.log('approve', body);
@@ -144,6 +157,12 @@ export class LogicFlowController {
     /**
      * 🌟 人机协同 (HITL)：特批审核人唤醒挂起的 AI 智能体并推动下游流转
      */
+    @AuditLog({
+        module: '流程审批',
+        action: 'AI挂起特批',
+        targetIdKey: 'instanceId',
+        bizLookup: 'approvalInstance',
+    })
     @Post('resume-ai')
     resumeAi(@Body() body: { instanceId: number; userId: number; userName?: string; approved: boolean; comment?: string }) {
         const { instanceId, userId, userName, approved, comment } = body;

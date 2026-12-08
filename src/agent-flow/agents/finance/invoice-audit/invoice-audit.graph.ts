@@ -10,7 +10,7 @@ import {
     SpecialApprovalRecord,
 } from '../../../core/base-agent.interface';
 import { AGENT_ROLES } from '../../../core/agent-roles.constant';
-import { useAgentLlm } from '../../../core/use-agent-llm';
+import { useAgentLlm } from '../../../../common/llm/use-agent-llm';
 import * as path from 'path';
 import * as fs from 'fs';
 import { execFile } from 'child_process';

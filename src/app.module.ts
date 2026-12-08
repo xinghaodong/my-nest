@@ -1,4 +1,5 @@
 import { MiddlewareConsumer, Module } from '@nestjs/common';
+import { APP_INTERCEPTOR } from '@nestjs/core';
 import { AppController } from './app.controller';
 import { AppService } from './app.service';
 import { TypeOrmModule } from '@nestjs/typeorm';
@@ -30,6 +31,8 @@ import { NotificationModule } from './notification/notification.module';
 import { ReconstructionModule } from './reconstruction/reconstruction.module';
 import { LowcodeCrudModule } from './lowcode-crud/lowcode-crud.module';
 import { DictModule } from './systemSetting/dict/dict.module';
+import { AuditLogModule } from './audit-log/audit-log.module';
+import { AuditLogInterceptor } from './audit-log/audit-log.interceptor';
 
 @Module({
     imports: [
@@ -88,9 +91,16 @@ import { DictModule } from './systemSetting/dict/dict.module';
         ReconstructionModule,
         LowcodeCrudModule,
         DictModule,
+        AuditLogModule,
     ],
     controllers: [AppController],
-    providers: [AppService],
+    providers: [
+        AppService,
+        {
+            provide: APP_INTERCEPTOR,
+            useClass: AuditLogInterceptor,
+        },
+    ],
 })
 export class AppModule {
     constructor(private dataSource: DataSource) {}

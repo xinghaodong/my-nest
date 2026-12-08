@@ -3,6 +3,7 @@ import { AuthService } from './auth.service';
 import { Public } from '../common/decorators/public.decorator';
 import { RateLimit } from '../common/decorators/rate-limit.decorator';
 import { RateLimitGuard } from '../common/guards/rate-limit.guard';
+import { AuditLog } from '../audit-log/audit-log.decorator';
 
 @Controller('auth')
 export class AuthController {
@@ -14,6 +15,7 @@ export class AuthController {
     @Public()
     @UseGuards(RateLimitGuard)
     @RateLimit({ limit: 5, ttl: 60, message: '登录尝试过于频繁，请1分钟后再试' })
+    @AuditLog({ module: '认证中心', action: '用户登录' })
     @Post('login')
     async login(@Body() body: { username: string; password: string }) {
         const user = await this.authService.validateUser(body.username, body.password);
@@ -24,6 +26,7 @@ export class AuthController {
     }
 
     // 安全退出登录接口（受全局 JwtAuthGuard 校验，自动从 req.user 获取当前用户并清空 Redis 白名单）
+    @AuditLog({ module: '认证中心', action: '退出登录' })
     @Post('logout')
     async logout(@Req() req: any) {
         const userId = req.user?.userId;

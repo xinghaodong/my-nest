@@ -2,6 +2,7 @@ import { BadRequestException, Body, Controller, Get, Post, Query, Req, Res } fro
 import { Request, Response } from 'express';
 import { LowcodeCrudService, SseEventCallback } from './lowcode-crud.service';
 import { getClientRulePresets } from './utils/field-rules.registry';
+import { AuditLog } from '../audit-log/audit-log.decorator';
 import {
     BatchDeleteRecordDto,
     ConvertFormDesignDto,
@@ -85,6 +86,7 @@ export class LowcodeCrudController {
     /**
      * 保存/更新低代码页面定义
      */
+    @AuditLog({ module: '低代码工厂', action: '保存低代码页面', bizLookup: 'crudPage' })
     @Post('savePage')
     async savePage(@Body() dto: SaveCrudPageDto, @Req() req: any) {
         return await this.lowcodeCrudService.savePage(dto, req?.user);
@@ -101,6 +103,12 @@ export class LowcodeCrudController {
     /**
      * 将表单设计器模型一键转化为低代码 CRUD 台账页面（幂等）
      */
+    @AuditLog({
+        module: '低代码工厂',
+        action: '表单转低代码台账',
+        targetIdKey: 'formDesignId',
+        bizLookup: 'crudPage',
+    })
     @Post('convertFromFormDesign')
     async convertFromFormDesign(@Body() dto: ConvertFormDesignDto, @Req() req: any) {
         return await this.lowcodeCrudService.convertFromFormDesign(dto, req?.user);
@@ -124,6 +132,7 @@ export class LowcodeCrudController {
     /**
      * 删除低代码页面及其运行态数据
      */
+    @AuditLog({ module: '低代码工厂', action: '删除低代码页面', bizLookup: 'crudPage' })
     @Post('deletePage')
     async deletePage(@Body() dto: DeleteCrudPageDto, @Req() req: any) {
         return await this.lowcodeCrudService.deletePage(dto, req?.user);
@@ -140,6 +149,7 @@ export class LowcodeCrudController {
     /**
      * 为父级目录增量补充角色访问权限
      */
+    @AuditLog({ module: '低代码工厂', action: '同步目录角色权限', targetIdKey: 'parentId' })
     @Post('publishedMenu/syncParentRoles')
     async syncParentMenuRoles(@Body('parentId') parentId: number, @Body('roleIds') roleIds: number[]) {
         return await this.lowcodeCrudService.syncParentMenuRoles(Number(parentId), roleIds);
@@ -148,6 +158,7 @@ export class LowcodeCrudController {
     /**
      * 一键发布低代码页面到系统菜单
      */
+    @AuditLog({ module: '低代码工厂', action: '发布台账菜单', targetIdKey: 'pageCode', bizLookup: 'crudPage' })
     @Post('publishMenu')
     async publishMenu(@Body() dto: PublishMenuDto) {
         return await this.lowcodeCrudService.publishMenu(dto);
@@ -172,6 +183,7 @@ export class LowcodeCrudController {
     /**
      * 运行态新增记录
      */
+    @AuditLog({ module: '低代码台账', action: '新增台账记录', bizLookup: 'crudPage' })
     @Post('records/create')
     async createRecord(@Body() dto: CreateRecordDto, @Req() req: any) {
         return await this.lowcodeCrudService.createRecord(dto, req?.user);
@@ -180,6 +192,7 @@ export class LowcodeCrudController {
     /**
      * 运行态更新记录
      */
+    @AuditLog({ module: '低代码台账', action: '修改台账记录', bizLookup: 'crudPage' })
     @Post('records/update')
     async updateRecord(@Body() dto: UpdateRecordDto, @Req() req: any) {
         return await this.lowcodeCrudService.updateRecord(dto, req?.user);
@@ -188,6 +201,7 @@ export class LowcodeCrudController {
     /**
      * 运行态删除单条记录
      */
+    @AuditLog({ module: '低代码台账', action: '删除台账记录', bizLookup: 'crudPage' })
     @Post('records/delete')
     async deleteRecord(@Body() dto: DeleteRecordDto, @Req() req: any) {
         return await this.lowcodeCrudService.deleteRecord(dto, req?.user);
@@ -196,6 +210,7 @@ export class LowcodeCrudController {
     /**
      * 运行态批量删除记录
      */
+    @AuditLog({ module: '低代码台账', action: '批量删除台账记录', bizLookup: 'crudPage' })
     @Post('records/batch-delete')
     async batchDeleteRecords(@Body() dto: BatchDeleteRecordDto, @Req() req: any) {
         return await this.lowcodeCrudService.batchDeleteRecords(dto, req?.user);
@@ -204,6 +219,7 @@ export class LowcodeCrudController {
     /**
      * 基于运行态记录一键发起关联工作流审批
      */
+    @AuditLog({ module: '低代码台账', action: '台账发起审批', bizLookup: 'crudPage' })
     @Post('records/startApproval')
     async startRecordApproval(@Body() dto: StartRecordApprovalDto, @Req() req: any) {
         return await this.lowcodeCrudService.startRecordApproval(dto, req?.user);

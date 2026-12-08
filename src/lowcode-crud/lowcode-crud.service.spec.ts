@@ -8,7 +8,7 @@ import { BadRequestException, ForbiddenException, ValidationPipe } from '@nestjs
 import { LowcodeCrudService } from './lowcode-crud.service';
 import { generateCrudSchemaWithAi, validateFieldsIr } from './lowcode-crud.ai';
 import { inferLayoutModeFromSchema, syncFieldsIrFromFormSchema } from './utils/form-schema-sync';
-import * as useAgentLlmModule from '../agent-flow/core/use-agent-llm';
+import * as useAgentLlmModule from '../common/llm/use-agent-llm';
 import { FormDesign } from '../form-design/entities/form-design.entity';
 import { ApprovalInstance } from '../logic-flow/entities/approval-instance.entity';
 import { CrudPage } from './entities/crud-page.entity';

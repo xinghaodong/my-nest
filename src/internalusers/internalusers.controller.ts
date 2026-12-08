@@ -5,6 +5,7 @@ import { UpdateInternaluserDto } from './dto/update-internaluser.dto';
 import { InternalUser } from './entities/internaluser.entity';
 
 import { QueryInternaluserDto } from './dto/query-internaluser.dto';
+import { AuditLog } from '../audit-log/audit-log.decorator';
 
 @Controller('internalusers')
 export class InternalusersController {
@@ -23,16 +24,19 @@ export class InternalusersController {
     }
 
     // 新增用户
+    @AuditLog({ module: '用户管理', action: '新增用户', bizLookup: 'internalUser' })
     @Post('add')
     async create(@Body() createInternaluserDto: CreateInternaluserDto): Promise<InternalUser> {
         return this.internalusersService.create(createInternaluserDto);
     }
     // 删除用户
+    @AuditLog({ module: '用户管理', action: '删除用户', bizLookup: 'internalUser' })
     @Post('delete')
     async remove(@Body('id', new ParseIntPipe()) id: number) {
         return this.internalusersService.remove(id);
     }
     // 更新用户
+    @AuditLog({ module: '用户管理', action: '修改用户', bizLookup: 'internalUser' })
     @Post('update')
     update(@Body('id', new ParseIntPipe()) id: number, @Body() updateUserDto: UpdateInternaluserDto) {
         return this.internalusersService.update(id, updateUserDto);
