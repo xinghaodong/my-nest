@@ -1,10 +1,9 @@
-import { Injectable, Logger, MessageEvent, NotFoundException } from '@nestjs/common';
+import { Injectable, Logger, NotFoundException, Optional } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { In, Repository } from 'typeorm';
-import { interval, merge, Observable, Subject } from 'rxjs';
-import { finalize, map } from 'rxjs/operators';
 import { NotificationType, SysNotification } from './entities/notification.entity';
 import { QueryNotificationDto } from './dto/query-notification.dto';
+import { SseService } from '../common/sse/sse.service';
 
 export interface NotifyUsersPayload {
     userIds: number[];
@@ -19,77 +18,13 @@ export interface NotifyUsersPayload {
 @Injectable()
 export class NotificationService {
     private readonly logger = new Logger(NotificationService.name);
-    private readonly userStreams = new Map<number, Set<Subject<MessageEvent>>>();
 
     constructor(
         @InjectRepository(SysNotification)
         private readonly notificationRepo: Repository<SysNotification>,
+        @Optional()
+        private readonly sseService?: SseService,
     ) {}
-
-    /**
-     * 为当前登录用户建立 SSE 长连接订阅流（支持同账号多标签页并存与 25s 心跳保活）
-     */
-    subscribe(userId: number): Observable<MessageEvent> {
-        const subject = new Subject<MessageEvent>();
-        let streamSet = this.userStreams.get(userId);
-        if (!streamSet) {
-            streamSet = new Set();
-            this.userStreams.set(userId, streamSet);
-        }
-        streamSet.add(subject);
-
-        // 连接建立后先推送一次 connected 事件，便于前端确认在线状态
-        setTimeout(() => {
-            if (!subject.closed) {
-                subject.next({
-                    type: 'connected',
-                    data: { userId, ts: Date.now() },
-                });
-            }
-        }, 50);
-
-        const heartbeat$ = interval(25000).pipe(
-            map(
-                (): MessageEvent => ({
-                    type: 'ping',
-                    data: { ts: Date.now() },
-                }),
-            ),
-        );
-
-        return merge(subject.asObservable(), heartbeat$).pipe(
-            finalize(() => {
-                const set = this.userStreams.get(userId);
-                if (set) {
-                    set.delete(subject);
-                    if (set.size === 0) {
-                        this.userStreams.delete(userId);
-                    }
-                }
-                if (!subject.closed) {
-                    subject.complete();
-                }
-            }),
-        );
-    }
-
-    private pushToOnlineUser(userId: number, eventName: string, payload: any): void {
-        const streams = this.userStreams.get(Number(userId));
-        if (!streams || streams.size === 0) return;
-
-        for (const subject of streams) {
-            if (!subject.closed) {
-                try {
-                    subject.next({
-                        type: eventName,
-                        data: payload,
-                    });
-                } catch (err: any) {
-                    this.logger.warn(`SSE 推送用户 #${userId} 失败: ${err?.message}`);
-                }
-            }
-        }
-    }
 
     /**
      * 落库站内信并向所有在线目标用户实时推送 SSE 提醒（容错不阻断主流程）
@@ -116,7 +51,7 @@ export class NotificationService {
             );
             const saved = await this.notificationRepo.save(entities);
             for (const item of saved) {
-                this.pushToOnlineUser(item.userId, 'notification', item);
+                this.sseService?.pushToUser(item.userId, 'notification', item);
             }
             return saved;
         } catch (err: any) {

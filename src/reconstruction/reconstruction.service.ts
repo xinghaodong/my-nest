@@ -1,12 +1,11 @@
-import { Injectable, Logger, BadRequestException, NotFoundException, OnModuleInit, MessageEvent } from '@nestjs/common';
+import { Injectable, Logger, BadRequestException, NotFoundException, OnModuleInit, Optional } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { ConfigService } from '@nestjs/config';
 import { ReconstructionTask, ReconstructionStatus } from './entities/reconstruction-task.entity';
 import { CreateTaskDto } from './dto/create-task.dto';
 import { QueryTaskDto } from './dto/query-task.dto';
-import { Subject, Observable, merge, interval } from 'rxjs';
-import { map } from 'rxjs/operators';
+import { SseService } from '../common/sse/sse.service';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import AdmZip = require('adm-zip');
@@ -17,13 +16,13 @@ export class ReconstructionService implements OnModuleInit {
     private odmUrl: string;
     private odmDataDir: string;
     private activePollers = new Map<string, NodeJS.Timeout>();
-    // SSE 实时事件广播流
-    private readonly taskEvents$ = new Subject<{ type: string; data: any }>();
 
     constructor(
         @InjectRepository(ReconstructionTask)
         private readonly taskRepo: Repository<ReconstructionTask>,
         private readonly configService: ConfigService,
+        @Optional()
+        private readonly sseService?: SseService,
     ) {
         this.odmUrl = this.configService.get<string>('ODM_URL', 'http://127.0.0.1:3050');
         const configuredDir = this.configService.get<string>('ODM_DATA_DIR', 'uploads/odm_cache');
@@ -36,39 +35,20 @@ export class ReconstructionService implements OnModuleInit {
     }
 
     /**
-     * 向所有已连接的 SSE 客户端广播实时事件
+     * 通过统一 SSE 总线广播实景三维建模任务实时事件
      */
     notifyTaskEvent(type: 'task_created' | 'task_updated' | 'task_completed' | 'task_failed' | 'task_deleted', data: any) {
         try {
-            this.taskEvents$.next({ type, data });
-        } catch (err) {
-            this.logger.warn(`广播 SSE 事件异常: ${err.message}`);
+            this.sseService?.broadcast('reconstruction', { type, data });
+        } catch (err: any) {
+            this.logger.warn(`广播 SSE 事件异常: ${err?.message || err}`);
         }
-    }
-
-    /**
-     * 获取 SSE 实时事件流 (内置 25 秒 ping 心跳，防止反向代理超时断开)
-     */
-    getTaskEventStream(): Observable<MessageEvent> {
-        const heartbeat$ = interval(25000).pipe(
-            map(() => ({
-                data: { type: 'ping', timestamp: Date.now() },
-            } as MessageEvent)),
-        );
-
-        const events$ = this.taskEvents$.asObservable().pipe(
-            map((event) => ({
-                data: event,
-            } as MessageEvent)),
-        );
-
-        return merge(events$, heartbeat$);
     }
 
     async onModuleInit() {
         this.logger.log(`🔗 NodeODM 引擎地址: ${this.odmUrl}`);
         this.logger.log(`📁 3D Tiles 产出存储根目录: ${this.odmDataDir}`);
-        this.logger.log('📡 SSE 实时推送通道已就绪 (/api/reconstruction/stream)');
+        this.logger.log('📡 实景三维事件已接入统一 SSE 总线 (/api/sse/stream, event: reconstruction)');
         // 服务重启后，自动尝试恢复之前未完成任务的轮询监听
         this.resumeUnfinishedTasks();
     }

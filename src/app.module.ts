@@ -27,6 +27,7 @@ import { FundEstimateModule } from './fund-estimate/fund-estimate.module';
 import { AgentFlowModule } from './agent-flow/agent-flow.module';
 import { RedisModule } from './common/redis/redis.module';
 import { DataScopeModule } from './common/data-scope/data-scope.module';
+import { SseModule } from './common/sse/sse.module';
 import { NotificationModule } from './notification/notification.module';
 import { ReconstructionModule } from './reconstruction/reconstruction.module';
 import { LowcodeCrudModule } from './lowcode-crud/lowcode-crud.module';
@@ -38,6 +39,7 @@ import { AuditLogInterceptor } from './audit-log/audit-log.interceptor';
     imports: [
         RedisModule,
         DataScopeModule,
+        SseModule,
         NotificationModule,
         ConfigModule.forRoot({
             isGlobal: true, // 使 ConfigModule 在整个应用程序中可用

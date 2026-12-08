@@ -13,13 +13,17 @@ import {
 import { Observable } from 'rxjs';
 import { NotificationService } from './notification.service';
 import { QueryNotificationDto } from './dto/query-notification.dto';
+import { SseService } from '../common/sse/sse.service';
 
 @Controller('notifications')
 export class NotificationController {
-    constructor(private readonly notificationService: NotificationService) {}
+    constructor(
+        private readonly notificationService: NotificationService,
+        private readonly sseService: SseService,
+    ) {}
 
     /**
-     * 用户级实时消息 SSE 长连接通道（受 JwtAuthGuard 保护，客户端通过 fetch Authorization Header 建连）
+     * 兼容旧路径的用户级 SSE 通道（底层已统一收口至 SseService /api/sse/stream）
      */
     @Sse('stream')
     stream(@Req() req: any): Observable<MessageEvent> {
@@ -27,7 +31,7 @@ export class NotificationController {
         if (!Number.isFinite(userId) || userId <= 0) {
             throw new BadRequestException('无法识别当前登录用户');
         }
-        return this.notificationService.subscribe(userId);
+        return this.sseService.subscribe(userId);
     }
 
     @Get('list')

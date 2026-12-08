@@ -9,10 +9,7 @@ import {
     UploadedFile,
     UseInterceptors,
     BadRequestException,
-    Sse,
-    MessageEvent,
 } from '@nestjs/common';
-import { Observable } from 'rxjs';
 import { FileInterceptor } from '@nestjs/platform-express';
 import { ReconstructionService } from './reconstruction.service';
 import { CreateTaskDto } from './dto/create-task.dto';
@@ -22,16 +19,6 @@ import { Public } from 'src/common/decorators/public.decorator';
 @Controller('reconstruction')
 export class ReconstructionController {
     constructor(private readonly reconstructionService: ReconstructionService) {}
-
-    /**
-     * SSE 实时推送通道：实时向客户端广播建模进度、状态变更与完成通知
-     * 客户端连接地址: /api/reconstruction/stream
-     */
-    @Public()
-    @Sse('stream')
-    streamEvents(): Observable<MessageEvent> {
-        return this.reconstructionService.getTaskEventStream();
-    }
 
     /**
      * 上传无人机航拍相片 ZIP 压缩包并创建三维重建任务
