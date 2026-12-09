@@ -24,6 +24,12 @@ export class ReconstructionController {
      * 上传无人机航拍相片 ZIP 压缩包并创建三维重建任务
      */
     @Public()
+    @Get('engine-options')
+    async getEngineOptions(@Query('refresh') refresh?: string) {
+        return this.reconstructionService.getEngineOptions(refresh === 'true' || refresh === '1');
+    }
+
+    @Public()
     @Post('upload-zip')
     @UseInterceptors(
         FileInterceptor('file', {

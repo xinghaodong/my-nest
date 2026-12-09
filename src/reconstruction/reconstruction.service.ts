@@ -5,13 +5,32 @@ import { ConfigService } from '@nestjs/config';
 import { ReconstructionTask, ReconstructionStatus } from './entities/reconstruction-task.entity';
 import { CreateTaskDto } from './dto/create-task.dto';
 import { QueryTaskDto } from './dto/query-task.dto';
+import {
+    BLOCKED_ODM_OPTION_NAMES,
+    FALLBACK_RAW_NODEODM_OPTIONS,
+    ODM_OPTION_GROUPS,
+    OdmOptionGroupMeta,
+    OdmOptionSchemaItem,
+    RawNodeOdmOption,
+    enrichNodeOdmOptions,
+    validateAndNormalizeOdmOptions,
+} from './odm-options.catalog';
 import { SseService } from '../common/sse/sse.service';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import AdmZip = require('adm-zip');
 
 /** 归档白名单：仅保留对外预览与下载所需的精炼成果，中间产物一律不搬 */
-const ARCHIVE_DIRS = ['3d_tiles', 'odm_dem', 'odm_orthophoto', 'odm_georeferencing', 'odm_report'];
+const ARCHIVE_DIRS = [
+    '3d_tiles',
+    'odm_dem',
+    'odm_orthophoto',
+    'orthophoto_tiles',
+    'dsm_tiles',
+    'dtm_tiles',
+    'odm_georeferencing',
+    'odm_report',
+];
 const ARCHIVE_FILES = ['task_output.txt', 'options.json', 'cameras.json', 'images.json', 'log.json', 'benchmark.txt'];
 const ARCHIVE_GLB = path.join('odm_texturing', 'odm_textured_model_geo.glb');
 
@@ -23,6 +42,15 @@ export class ReconstructionService implements OnModuleInit {
     /** NodeODM 缓存之外的成果归档目录（静态托管根目录，不受引擎清理策略影响） */
     private modelsDir: string;
     private activePollers = new Map<string, NodeJS.Timeout>();
+    private engineOptionsCache: {
+        fetchedAt: number;
+        payload: {
+            source: 'live' | 'fallback';
+            groups: OdmOptionGroupMeta[];
+            options: OdmOptionSchemaItem[];
+            blocked: string[];
+        };
+    } | null = null;
 
     constructor(
         @InjectRepository(ReconstructionTask)
@@ -69,12 +97,64 @@ export class ReconstructionService implements OnModuleInit {
     }
 
     /**
+     * 获取 NodeODM 引擎参数定义（带中文说明、分组与安全白名单）
+     */
+    async getEngineOptions(forceRefresh = false): Promise<{
+        source: 'live' | 'fallback';
+        groups: OdmOptionGroupMeta[];
+        options: OdmOptionSchemaItem[];
+        blocked: string[];
+    }> {
+        const now = Date.now();
+        if (!forceRefresh && this.engineOptionsCache && now - this.engineOptionsCache.fetchedAt < 5 * 60 * 1000) {
+            return this.engineOptionsCache.payload;
+        }
+
+        let rawOptions: RawNodeOdmOption[] | null = null;
+        let source: 'live' | 'fallback' = 'live';
+
+        try {
+            const res = await fetch(`${this.odmUrl}/options`, {
+                signal: AbortSignal.timeout(4000),
+            });
+            if (res.ok) {
+                const json = await res.json();
+                if (Array.isArray(json) && json.length > 0) {
+                    rawOptions = json as RawNodeOdmOption[];
+                }
+            }
+        } catch (err: any) {
+            this.logger.warn(`拉取 NodeODM /options 失败，回退内置元数据: ${err?.message || err}`);
+        }
+
+        if (!rawOptions) {
+            rawOptions = FALLBACK_RAW_NODEODM_OPTIONS;
+            source = 'fallback';
+        }
+
+        const payload = {
+            source,
+            groups: ODM_OPTION_GROUPS,
+            options: enrichNodeOdmOptions(rawOptions),
+            blocked: Array.from(BLOCKED_ODM_OPTION_NAMES),
+        };
+
+        if (source === 'live') {
+            this.engineOptionsCache = { fetchedAt: now, payload };
+        }
+        return payload;
+    }
+
+    /**
      * 接收上传的 ZIP 压缩包，创建并立即启动异步三维重建流水线
      */
     async createTaskFromZip(file: Express.Multer.File, dto: CreateTaskDto): Promise<ReconstructionTask> {
         if (!file) {
             throw new BadRequestException('请上传包含无人机航拍相片的 ZIP 压缩包');
         }
+
+        const engineMeta = await this.getEngineOptions();
+        const odmOptions = validateAndNormalizeOdmOptions(dto.odmOptions, engineMeta.options);
 
         const taskName = dto.name || path.parse(file.originalname).name || `航拍三维建模_${Date.now()}`;
 
@@ -87,8 +167,9 @@ export class ReconstructionService implements OnModuleInit {
             progress: 0,
             stage: '等待解压相片',
             options: {
-                quality: dto.quality || 'low',
-                withDem: dto.withDem || false,
+                quality: (odmOptions['feature-quality'] as string) || dto.quality || 'low',
+                withDem: Boolean(odmOptions.dsm || odmOptions.dtm || dto.withDem),
+                odmOptions,
             },
         });
         const savedTask = await this.taskRepo.save(task);
@@ -140,20 +221,33 @@ export class ReconstructionService implements OnModuleInit {
             await this.taskRepo.save(task);
             this.logger.log(`✔ [${taskId}] 成功提取 ${imagePaths.length} 张相片`);
 
-            // [步骤 2]: 组装 CPU / GPU 通用的建模参数
+            // [步骤 2]: 组装默认稳妥基线 + 用户自定义 ODM 参数（去重合并，用户显式配置优先）
             const quality = task.options?.quality || 'low';
-            const options: Array<{ name: string; value: any }> = [
-                { name: '3d-tiles', value: true },          // 输出 Cesium 3D Tiles
-                { name: 'use-exif', value: true },          // 提取照片 GPS / POS 信息
-                { name: 'feature-quality', value: quality }, // 特征点抽取精度 (默认 low)
-                { name: 'pc-quality', value: 'lowest' },    // 密集点云降噪防 OOM 点云稠密程度
-                { name: 'mesh-octree-depth', value: 8 },    // 网格细分层级 范围 1 ~ 14（NodeODM 默认是 11，官方推荐城市建筑用 8 ~ 12）
-                { name: 'skip-orthophoto', value: false },  // 输出二维正射影像（DOM），供底图/量算使用
-            ];
+            const optionMap = new Map<string, any>([
+                ['3d-tiles', true],            // 默认输出 Cesium 3D Tiles
+                ['use-exif', true],            // 提取照片 GPS / POS 信息
+                ['feature-quality', quality],  // 特征点提取清晰度
+                ['pc-quality', 'lowest'],      // 稠密点云精细度基线（可由 odmOptions 覆盖）
+                ['mesh-octree-depth', 8],      // 网格八叉树细分层级基线（可由 odmOptions 覆盖）
+                ['skip-orthophoto', false],    // 默认输出二维正射影像（DOM），可由 odmOptions 覆盖
+            ]);
 
             if (task.options?.withDem) {
-                options.push({ name: 'dsm', value: true }, { name: 'dtm', value: true });
+                optionMap.set('dsm', true);
+                optionMap.set('dtm', true);
             }
+
+            const customOdmOptions = task.options?.odmOptions;
+            if (customOdmOptions && typeof customOdmOptions === 'object') {
+                for (const [key, value] of Object.entries(customOdmOptions)) {
+                    if (value === undefined || value === null || value === '') continue;
+                    optionMap.set(key, value);
+                }
+            }
+
+            const options: Array<{ name: string; value: any }> = Array.from(optionMap.entries()).map(
+                ([name, value]) => ({ name, value }),
+            );
 
             // [步骤 3]: 初始化 NodeODM 任务 (/task/new/init)
             await this.updateTaskStatus(taskId, ReconstructionStatus.UPLOADING, 10, '正在向 NodeODM 引擎注册任务...');
@@ -229,13 +323,44 @@ export class ReconstructionService implements OnModuleInit {
             clearInterval(this.activePollers.get(taskId)!);
         }
 
+        let consecutiveNetworkErrors = 0;
+        let consecutiveMissingTaskErrors = 0;
+
+        const markPollingFailed = async (reason: string) => {
+            clearInterval(interval);
+            this.activePollers.delete(taskId);
+            await this.taskRepo.update(taskId, {
+                status: ReconstructionStatus.FAILED,
+                stage: '引擎中断失败',
+                errorMessage: reason,
+            });
+            this.logger.error(`❌ [${taskId}] 轮询中止并标记失败: ${reason}`);
+            this.notifyTaskEvent('task_failed', {
+                id: taskId,
+                status: ReconstructionStatus.FAILED,
+                stage: '引擎中断失败',
+                errorMessage: reason,
+            });
+        };
+
         const interval = setInterval(async () => {
             try {
-                const infoRes = await fetch(`${this.odmUrl}/task/${odmUuid}/info`);
+                const infoRes = await fetch(`${this.odmUrl}/task/${odmUuid}/info`, {
+                    signal: AbortSignal.timeout(5000),
+                });
+                consecutiveNetworkErrors = 0;
                 if (!infoRes.ok) {
-                    this.logger.warn(`获取任务 [${odmUuid}] 状态失败: ${infoRes.status}`);
+                    const errBody = await infoRes.text().catch(() => '');
+                    this.logger.warn(`获取任务 [${odmUuid}] 状态失败 (${infoRes.status}): ${errBody}`);
+                    if (infoRes.status === 400 || infoRes.status === 404) {
+                        consecutiveMissingTaskErrors += 1;
+                        if (consecutiveMissingTaskErrors >= 5) {
+                            await markPollingFailed(`NodeODM 中找不到任务 ${odmUuid}（引擎可能已重启并清理临时目录）`);
+                        }
+                    }
                     return;
                 }
+                consecutiveMissingTaskErrors = 0;
                 const info = await infoRes.json();
                 const code = info.status?.code;
                 const progress = info.progress || 0;
@@ -328,8 +453,14 @@ export class ReconstructionService implements OnModuleInit {
                     progress: Math.min(progress, 99),
                     stage: stageText,
                 });
-            } catch (pollErr) {
-                this.logger.warn(`轮询出现异常: ${pollErr.message}`);
+            } catch (pollErr: any) {
+                consecutiveNetworkErrors += 1;
+                this.logger.warn(
+                    `轮询出现异常 (${consecutiveNetworkErrors}/20): ${pollErr?.message || pollErr}`,
+                );
+                if (consecutiveNetworkErrors >= 20) {
+                    await markPollingFailed(`连续 ${consecutiveNetworkErrors} 次无法连接 NodeODM 引擎: ${pollErr?.message || 'fetch failed'}`);
+                }
             }
         }, 3000);
 
