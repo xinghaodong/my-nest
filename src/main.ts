@@ -38,12 +38,20 @@ async function bootstrap() {
     app.useStaticAssets(uploadsPath, { prefix: '/uploads', ...staticOptions });
     app.useStaticAssets(uploadsPath, { prefix: '/api/uploads', ...staticOptions });
 
-    // 静态资源托管：实景三维 3D Tiles 产出目录 (Cesium 可直接跨域请求)
+    // 静态资源托管：实景三维成果目录 (Cesium 可直接跨域请求)
+    // 优先托管成果归档目录（NodeODM 清理不到），再回退引擎缓存目录（兼容历史任务）
+    const rawModelsDir = configService.get<string>('MODELS_DIR', 'uploads/models');
+    const modelsPath = resolve(process.cwd(), rawModelsDir);
+    if (!fs.existsSync(modelsPath)) {
+        fs.mkdirSync(modelsPath, { recursive: true });
+    }
     const rawOdmDataDir = configService.get<string>('ODM_DATA_DIR', 'uploads/odm_cache');
     const odmDataPath = resolve(process.cwd(), rawOdmDataDir);
     if (!fs.existsSync(odmDataPath)) {
         fs.mkdirSync(odmDataPath, { recursive: true });
     }
+    app.useStaticAssets(modelsPath, { prefix: '/models', ...staticOptions });
+    app.useStaticAssets(modelsPath, { prefix: '/api/models', ...staticOptions });
     app.useStaticAssets(odmDataPath, { prefix: '/models', ...staticOptions });
     app.useStaticAssets(odmDataPath, { prefix: '/api/models', ...staticOptions });
 

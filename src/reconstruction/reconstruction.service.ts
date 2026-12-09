@@ -10,11 +10,18 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import AdmZip = require('adm-zip');
 
+/** 归档白名单：仅保留对外预览与下载所需的精炼成果，中间产物一律不搬 */
+const ARCHIVE_DIRS = ['3d_tiles', 'odm_dem', 'odm_orthophoto', 'odm_georeferencing', 'odm_report'];
+const ARCHIVE_FILES = ['task_output.txt', 'options.json', 'cameras.json', 'images.json', 'log.json', 'benchmark.txt'];
+const ARCHIVE_GLB = path.join('odm_texturing', 'odm_textured_model_geo.glb');
+
 @Injectable()
 export class ReconstructionService implements OnModuleInit {
     private readonly logger = new Logger(ReconstructionService.name);
     private odmUrl: string;
     private odmDataDir: string;
+    /** NodeODM 缓存之外的成果归档目录（静态托管根目录，不受引擎清理策略影响） */
+    private modelsDir: string;
     private activePollers = new Map<string, NodeJS.Timeout>();
 
     constructor(
@@ -32,6 +39,13 @@ export class ReconstructionService implements OnModuleInit {
         if (!fs.existsSync(this.odmDataDir)) {
             fs.mkdirSync(this.odmDataDir, { recursive: true });
         }
+        const configuredModelsDir = this.configService.get<string>('MODELS_DIR', 'uploads/models');
+        this.modelsDir = path.isAbsolute(configuredModelsDir)
+            ? configuredModelsDir
+            : path.resolve(process.cwd(), configuredModelsDir);
+        if (!fs.existsSync(this.modelsDir)) {
+            fs.mkdirSync(this.modelsDir, { recursive: true });
+        }
     }
 
     /**
@@ -47,7 +61,8 @@ export class ReconstructionService implements OnModuleInit {
 
     async onModuleInit() {
         this.logger.log(`🔗 NodeODM 引擎地址: ${this.odmUrl}`);
-        this.logger.log(`📁 3D Tiles 产出存储根目录: ${this.odmDataDir}`);
+        this.logger.log(`📁 NodeODM 引擎缓存目录: ${this.odmDataDir}`);
+        this.logger.log(`📁 成果归档目录 (对外托管): ${this.modelsDir}`);
         this.logger.log('📡 实景三维事件已接入统一 SSE 总线 (/api/sse/stream, event: reconstruction)');
         // 服务重启后，自动尝试恢复之前未完成任务的轮询监听
         this.resumeUnfinishedTasks();
@@ -131,9 +146,9 @@ export class ReconstructionService implements OnModuleInit {
                 { name: '3d-tiles', value: true },          // 输出 Cesium 3D Tiles
                 { name: 'use-exif', value: true },          // 提取照片 GPS / POS 信息
                 { name: 'feature-quality', value: quality }, // 特征点抽取精度 (默认 low)
-                { name: 'pc-quality', value: 'lowest' },    // 密集点云降噪防 OOM
-                { name: 'mesh-octree-depth', value: 8 },    // 网格细分层级
-                { name: 'skip-orthophoto', value: true },   // 跳过二维正射，纯出三维
+                { name: 'pc-quality', value: 'lowest' },    // 密集点云降噪防 OOM 点云稠密程度
+                { name: 'mesh-octree-depth', value: 8 },    // 网格细分层级 范围 1 ~ 14（NodeODM 默认是 11，官方推荐城市建筑用 8 ~ 12）
+                { name: 'skip-orthophoto', value: false },  // 输出二维正射影像（DOM），供底图/量算使用
             ];
 
             if (task.options?.withDem) {
@@ -248,6 +263,9 @@ export class ReconstructionService implements OnModuleInit {
                         this.logger.log(`🧹 [${taskId}] 已清理本地临时解压相片目录`);
                     }
 
+                    // 成果先归档出引擎缓存目录，再对外声明成功（NodeODM 会清理自己的缓存）
+                    this.archiveTaskArtifacts(odmUuid);
+
                     await this.taskRepo.update(taskId, {
                         status: ReconstructionStatus.SUCCESS,
                         progress: 100,
@@ -316,6 +334,74 @@ export class ReconstructionService implements OnModuleInit {
         }, 3000);
 
         this.activePollers.set(taskId, interval);
+    }
+
+    /**
+     * 将 NodeODM 缓存中的精炼成果归档到引擎清理不到的对外目录
+     * （NodeODM 会按 48h 规则/孤儿目录清理 odm_cache，成果必须提前搬离）
+     */
+    private archiveTaskArtifacts(odmUuid: string) {
+        const srcDir = path.join(this.odmDataDir, odmUuid);
+        if (!fs.existsSync(srcDir)) {
+            this.logger.warn(`⚠️ [${odmUuid}] 引擎缓存目录不存在，跳过成果归档`);
+            return;
+        }
+
+        const finalDest = path.join(this.modelsDir, odmUuid);
+        const tilesetEntry = path.join(finalDest, '3d_tiles', 'model', 'tileset.json');
+        if (fs.existsSync(tilesetEntry)) {
+            this.logger.log(`📦 [${odmUuid}] 成果已归档，跳过重复拷贝`);
+            return;
+        }
+
+        // 先拷贝到临时目录再原子 rename，避免前端预览到半截瓦片
+        const tmpDest = path.join(this.modelsDir, `.tmp-${odmUuid}-${Date.now()}`);
+        try {
+            fs.mkdirSync(tmpDest, { recursive: true });
+
+            for (const dir of ARCHIVE_DIRS) {
+                const src = path.join(srcDir, dir);
+                if (fs.existsSync(src)) {
+                    fs.cpSync(src, path.join(tmpDest, dir), { recursive: true, force: true });
+                }
+            }
+            for (const file of ARCHIVE_FILES) {
+                const src = path.join(srcDir, file);
+                if (fs.existsSync(src)) {
+                    fs.copyFileSync(src, path.join(tmpDest, file));
+                }
+            }
+            const glbSrc = path.join(srcDir, ARCHIVE_GLB);
+            if (fs.existsSync(glbSrc)) {
+                fs.mkdirSync(path.join(tmpDest, path.dirname(ARCHIVE_GLB)), { recursive: true });
+                fs.copyFileSync(glbSrc, path.join(tmpDest, ARCHIVE_GLB));
+            }
+
+            if (fs.existsSync(finalDest)) {
+                fs.rmSync(finalDest, { recursive: true, force: true });
+            }
+            fs.renameSync(tmpDest, finalDest);
+            this.logger.log(`📦 [${odmUuid}] 成果已归档至 ${finalDest}`);
+        } catch (err: any) {
+            this.logger.error(`❌ [${odmUuid}] 成果归档失败: ${err?.message || err}`);
+            try {
+                fs.rmSync(tmpDest, { recursive: true, force: true });
+            } catch {}
+        }
+    }
+
+    /**
+     * 从归档目录读取任务日志尾部（引擎缓存被清理后的兜底）
+     */
+    private readArchivedLogTail(odmUuid: string, lines: number): string[] | null {
+        const logPath = path.join(this.modelsDir, odmUuid, 'task_output.txt');
+        if (!fs.existsSync(logPath)) return null;
+        try {
+            const content = fs.readFileSync(logPath, 'utf-8');
+            return content.split(/\r?\n/).filter(Boolean).slice(-lines);
+        } catch {
+            return null;
+        }
     }
 
     /**
@@ -411,6 +497,9 @@ export class ReconstructionService implements OnModuleInit {
             const logs = await logRes.json();
             return { logs: Array.isArray(logs) ? logs : [logs] };
         } catch (e) {
+            // 引擎侧任务可能已被清理，回退读取归档副本
+            const archivedLogs = this.readArchivedLogTail(task.odmUuid, lines);
+            if (archivedLogs) return { logs: archivedLogs };
             return { logs: [`获取日志失败: ${e.message}`] };
         }
     }
@@ -478,6 +567,15 @@ export class ReconstructionService implements OnModuleInit {
                 }
             } catch (e) {
                 this.logger.warn(`清理 odm_data 物理目录异常: ${e.message}`);
+            }
+
+            try {
+                const archiveDir = path.join(this.modelsDir, task.odmUuid);
+                if (fs.existsSync(archiveDir)) {
+                    fs.rmSync(archiveDir, { recursive: true, force: true });
+                }
+            } catch (e) {
+                this.logger.warn(`清理成果归档目录异常: ${e.message}`);
             }
         }
 

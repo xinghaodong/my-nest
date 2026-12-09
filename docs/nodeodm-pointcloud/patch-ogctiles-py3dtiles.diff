@@ -1,0 +1,90 @@
+# Draft patch for OpenDroneMap/ODM (not yet submitted)
+#
+# What it does:
+#   Replace the broken `entwine convert` call in opendm/ogctiles.py::build_pointcloud()
+#   with py3dtiles, which converts the georeferenced LAZ directly to Cesium 3D Tiles
+#   (EPSG:4978 pnts). Verified inside opendronemap/nodeodm (ODM 3.6.2, Python 3.12):
+#   330k points -> 5.8 MB in a few seconds, Cesium loads tileset.json directly.
+#
+# Dependency change (Dockerfile / build):
+#   pip install "py3dtiles[las]" lazrs
+#   - ODM image already has pip + a Python 3.12 venv at /code/venv
+#   - `[las]` pulls laspy; lazrs enables .laz decoding (without it py3dtiles
+#     reports "support not found for files [...]")
+#   - pin if desired: py3dtiles==12.1.1 lazrs==<version> (tested combination)
+#
+# Note: --color_scale 256 is needed because ODM's dense cloud stores 8-bit
+# rgb, py3dtiles assumes 16-bit by default and the tiles may render black.
+
+--- a/opendm/ogctiles.py
++++ b/opendm/ogctiles.py
+@@ -55,33 +55,17 @@
+ def build_pointcloud(input_pointcloud, output_path, max_concurrency, rerun=False):
+     if not os.path.isfile(input_pointcloud):
+         log.ODM_WARNING("No input point cloud file to process")
+         return
+
+     if rerun and io.dir_exists(output_path):
+         log.ODM_WARNING("Removing previous 3D tiles directory: %s" % output_path)
+         shutil.rmtree(output_path)
+
+     log.ODM_INFO("Generating OGC 3D Tiles point cloud")
+
+     try:
+-        if not os.path.isdir(output_path):
+-            os.mkdir(output_path)
+-
+-        tmpdir = os.path.join(output_path, "tmp")
+-        entwine_output = os.path.join(output_path, "entwine")
+-
+-        build_entwine([input_pointcloud], tmpdir, entwine_output, max_concurrency, "EPSG:4978")
+-
+-        kwargs = {
+-            'input': entwine_output,
+-            'output': output_path,
+-        }
+-        system.run('entwine convert -i "{input}" -o "{output}"'.format(**kwargs))
+-
+-        for d in [tmpdir, entwine_output]:
+-            if os.path.isdir(d):
+-                shutil.rmtree(d)
++        # Direct LAZ -> 3D Tiles (pnts) conversion. The previous implementation
++        # used `entwine build` + `entwine convert`, but `convert` currently
++        # aborts on EPT 1.1 input with:
++        #   json.exception.type_error.302: type must be string, but is object
++        #   free(): double free detected in tcache 2
++        # py3dtiles produces compatible Cesium tiles in a single step and is
++        # already available to the ODM Python environment (see Dockerfile:
++        # pip install "py3dtiles[las]" lazrs).
++        kwargs = {
++            'input': input_pointcloud,
++            'output': output_path,
++            'threads': max_concurrency,
++        }
++        system.run(
++            'py3dtiles convert "{input}" --out "{output}" --srs_out 4978 '
++            '--color_scale 256 --jobs {threads} --overwrite'.format(**kwargs)
++        )
+     except Exception as e:
+         log.ODM_WARNING("Cannot build 3D tiles point cloud: %s" % str(e))
+#
+# Alternative (smaller diff, keeps the entwine path as primary):
+#
+#     try:
+#         ... existing entwine build + entwine convert ...
+#     except Exception as e:
+#         log.ODM_WARNING("entwine convert failed (%s), falling back to py3dtiles" % str(e))
+#         if io.dir_exists(output_path):
+#             shutil.rmtree(output_path)
+#         system.run('py3dtiles convert "{input}" --out "{output}" --srs_out 4978 '
+#                    '--color_scale 256 --jobs {threads} --overwrite'.format(
+#                        input=input_pointcloud, output=output_path, threads=max_concurrency))
+#
+# --- Dockerfile (or requirements) ---
+# +RUN pip3 install --no-cache-dir "py3dtiles[las]" lazrs
+#
+# Test plan for the PR:
+#   1. Update snapshot/regression dataset expected outputs (pointcloud 3d tiles exist).
+#   2. tests/stages: add assertion that `3d_tiles/pointcloud/tileset.json` exists
+#      when --3d-tiles is enabled.
+#   3. Smoke test in Cesium: Cesium3DTileset.fromUrl(.../pointcloud/tileset.json)

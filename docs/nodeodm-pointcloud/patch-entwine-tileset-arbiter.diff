@@ -1,0 +1,40 @@
+# Draft PR for OpenDroneMap/entwine (target branch: ODM)
+#
+# What it does:
+#   Fixes the crash that makes `entwine convert` fail for every invocation:
+#   json.exception.type_error.302: type must be string, but is object.
+#
+# Root cause:
+#   Tileset's ctor passes the nlohmann json config object directly to
+#   arbiter::Arbiter, whose only constructor takes a std::string
+#   (arbiter.hpp:5264: Arbiter(std::string stringifiedJson)). The implicit
+#   json -> std::string conversion calls get<std::string>() on an object and
+#   throws before anything else runs.
+#
+# Verified (2026-12-08):
+#   - Built this branch with the patch (cmake + PDAL from ODM 3.6.2 image, ~1 min)
+#   - entwine convert -i <self-built ept> -o <out>     -> "Done.", tileset.json + *.pnts (5.6 MB)
+#   - entwine convert -i <real ODM task ept> -o <out>  -> "Done.", tileset.json + *.pnts (5.6 MB)
+#   - nonexistent input -> "Could not read file .../ept.json" (no more type_error.302)
+#   - tileset.json is valid 3D Tiles 1.0, ECEF bounds (EPSG:4978)
+#
+# Test plan for CI:
+#   1. Regression: build a tiny EPT from test data in CI and run convert on it.
+#   2. Confirm ODM pipeline (`--3d-tiles`) produces 3d_tiles/pointcloud/tileset.json.
+#
+# Note: the separate `free(): double free detected` printed at process exit
+# (also visible with `entwine --version`) is unrelated and not addressed here.
+
+--- a/entwine/formats/cesium/tileset.cpp
++++ b/entwine/formats/cesium/tileset.cpp
+@@ -19,7 +19,8 @@
+ namespace cesium
+ {
+
+ Tileset::Tileset(const json& config)
+-    : m_endpoints(Endpoints( std::make_shared<arbiter::Arbiter>(config), config::getInput(config).front(), config::getTmp(config)))
++    : m_endpoints(Endpoints( std::make_shared<arbiter::Arbiter>(config.value("arbiter", json()).dump()),
++                             config::getInput(config).front(), config::getTmp(config)))
+     , m_in(m_endpoints.arbiter->getEndpoint(config::getInput(config).front()))
+     , m_out(m_endpoints.arbiter->getEndpoint(config::getOutput(config)))
+     , m_tmp(m_endpoints.arbiter->getEndpoint(config::getTmp(config)))
