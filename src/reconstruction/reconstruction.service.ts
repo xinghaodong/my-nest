@@ -507,6 +507,7 @@ export class ReconstructionService implements OnModuleInit {
                 fs.mkdirSync(path.join(tmpDest, path.dirname(ARCHIVE_GLB)), { recursive: true });
                 fs.copyFileSync(glbSrc, path.join(tmpDest, ARCHIVE_GLB));
             }
+            this.copyReportCharts(srcDir, tmpDest);
 
             if (fs.existsSync(finalDest)) {
                 fs.rmSync(finalDest, { recursive: true, force: true });
@@ -518,6 +519,38 @@ export class ReconstructionService implements OnModuleInit {
             try {
                 fs.rmSync(tmpDest, { recursive: true, force: true });
             } catch {}
+        }
+    }
+
+    /**
+     * 归档 OpenSfM / ODM 生成的质检可视化图表 (.png) 到 odm_report/charts
+     * （不拷贝大型中间文件，仅保留轻量化诊断图片）
+     */
+    private copyReportCharts(srcDir: string, destDir: string): boolean {
+        const statsDir = path.join(srcDir, 'opensfm', 'stats');
+        if (!fs.existsSync(statsDir)) return false;
+
+        const targetDir = path.join(destDir, 'odm_report', 'charts');
+        try {
+            const files = fs.readdirSync(statsDir).filter((f) => f.toLowerCase().endsWith('.png'));
+            if (files.length === 0) return false;
+            fs.mkdirSync(targetDir, { recursive: true });
+            for (const file of files) {
+                fs.copyFileSync(path.join(statsDir, file), path.join(targetDir, file));
+            }
+            return true;
+        } catch (err: any) {
+            this.logger.warn(`拷贝质检图表资源异常: ${err?.message || err}`);
+            return false;
+        }
+    }
+
+    private readJsonFileSafe(filePath: string): any | null {
+        if (!fs.existsSync(filePath)) return null;
+        try {
+            return JSON.parse(fs.readFileSync(filePath, 'utf-8'));
+        } catch {
+            return null;
         }
     }
 
@@ -583,6 +616,69 @@ export class ReconstructionService implements OnModuleInit {
     }
 
     /**
+     * 探测指定 odmUuid 在归档目录或引擎缓存目录中已产出的成果与静态访问 URL
+     */
+    private inspectTaskArtifacts(odmUuid?: string | null) {
+        if (!odmUuid) return null;
+
+        const archiveDir = path.join(this.modelsDir, odmUuid);
+        const cacheDir = path.join(this.odmDataDir, odmUuid);
+
+        const resolveTaskFile = (...segments: string[]): string | null => {
+            const inArchive = path.join(archiveDir, ...segments);
+            if (fs.existsSync(inArchive)) return inArchive;
+            const inCache = path.join(cacheDir, ...segments);
+            if (fs.existsSync(inCache)) return inCache;
+            return null;
+        };
+
+        const urlPrefix = `/api/models/${encodeURIComponent(odmUuid)}`;
+        const hasOrthoPng = Boolean(resolveTaskFile('odm_orthophoto', 'odm_orthophoto.png'));
+        const hasOrthoTif = Boolean(resolveTaskFile('odm_orthophoto', 'odm_orthophoto.tif'));
+        const hasOrthoTiles = Boolean(resolveTaskFile('orthophoto_tiles', 'tilemapresource.xml'));
+        const hasDsmTiles = Boolean(resolveTaskFile('dsm_tiles', 'tilemapresource.xml'));
+        const hasDtmTiles = Boolean(resolveTaskFile('dtm_tiles', 'tilemapresource.xml'));
+        const hasReportPdf = Boolean(resolveTaskFile('odm_report', 'report.pdf'));
+        const hasPointcloudTiles = Boolean(resolveTaskFile('3d_tiles', 'pointcloud', 'tileset.json'));
+        const hasModelTiles = Boolean(resolveTaskFile('3d_tiles', 'model', 'tileset.json'));
+        const hasGlb = Boolean(resolveTaskFile('odm_texturing', 'odm_textured_model_geo.glb'));
+        const hasDsm = Boolean(resolveTaskFile('odm_dem', 'dsm.tif'));
+        const hasDtm = Boolean(resolveTaskFile('odm_dem', 'dtm.tif'));
+        const hasShotsGeojson = Boolean(resolveTaskFile('odm_report', 'shots.geojson'));
+
+        return {
+            archiveDir,
+            cacheDir,
+            resolveTaskFile,
+            urlPrefix,
+            hasOrthoPng,
+            hasOrthoTif,
+            hasOrthoTiles,
+            hasDsmTiles,
+            hasDtmTiles,
+            hasReportPdf,
+            hasPointcloudTiles,
+            hasModelTiles,
+            hasGlb,
+            hasDsm,
+            hasDtm,
+            hasShotsGeojson,
+            urls: {
+                orthophotoPng: hasOrthoPng ? `${urlPrefix}/odm_orthophoto/odm_orthophoto.png` : null,
+                orthophotoTif: hasOrthoTif ? `${urlPrefix}/odm_orthophoto/odm_orthophoto.tif` : null,
+                orthophotoTiles: hasOrthoTiles ? `${urlPrefix}/orthophoto_tiles` : null,
+                dsmTiles: hasDsmTiles ? `${urlPrefix}/dsm_tiles` : null,
+                dtmTiles: hasDtmTiles ? `${urlPrefix}/dtm_tiles` : null,
+                reportPdf: hasReportPdf ? `${urlPrefix}/odm_report/report.pdf` : null,
+                modelTiles: hasModelTiles ? `${urlPrefix}/3d_tiles/model/tileset.json` : null,
+                pointcloudTiles: hasPointcloudTiles ? `${urlPrefix}/3d_tiles/pointcloud/tileset.json` : null,
+                glb: hasGlb ? `${urlPrefix}/odm_texturing/odm_textured_model_geo.glb` : null,
+                shotsGeojson: hasShotsGeojson ? `${urlPrefix}/odm_report/shots.geojson` : null,
+            },
+        };
+    }
+
+    /**
      * 分页查询任务列表
      */
     async findAll(dto: QueryTaskDto) {
@@ -599,7 +695,17 @@ export class ReconstructionService implements OnModuleInit {
         query.orderBy('task.createdAt', 'DESC');
         query.skip((page - 1) * pageSize).take(pageSize);
 
-        const [list, total] = await query.getManyAndCount();
+        const [rows, total] = await query.getManyAndCount();
+        const list = rows.map((task) => {
+            if (task.status !== ReconstructionStatus.SUCCESS || !task.odmUuid) {
+                return task;
+            }
+            const info = this.inspectTaskArtifacts(task.odmUuid);
+            return {
+                ...task,
+                artifacts: info?.urls || null,
+            };
+        });
         return { list, total, page, pageSize };
     }
 
@@ -612,6 +718,124 @@ export class ReconstructionService implements OnModuleInit {
             throw new NotFoundException(`任务不存在: ${id}`);
         }
         return task;
+    }
+
+    /**
+     * 获取任务的结构化中文质检报告数据（兼容历史归档与引擎缓存兜底）
+     */
+    async getTaskReport(id: string) {
+        const task = await this.findOne(id);
+        if (!task.odmUuid) {
+            throw new BadRequestException('该任务尚未提交至 NodeODM 引擎，暂无质检报告数据');
+        }
+
+        const odmUuid = task.odmUuid;
+        const inspected = this.inspectTaskArtifacts(odmUuid)!;
+        const { archiveDir, cacheDir, resolveTaskFile, urlPrefix } = inspected;
+
+        // 对已完成但尚未归档图表目录的存量任务做一次懒同步
+        const archivedChartsDir = path.join(archiveDir, 'odm_report', 'charts');
+        if (fs.existsSync(archiveDir) && !fs.existsSync(archivedChartsDir) && fs.existsSync(cacheDir)) {
+            this.copyReportCharts(cacheDir, archiveDir);
+        }
+
+        const statsPath = resolveTaskFile('odm_report', 'stats.json');
+        const shotsPath = resolveTaskFile('odm_report', 'shots.geojson');
+        const boundsPath = resolveTaskFile('odm_georeferencing', 'odm_georeferenced_model.bounds.geojson');
+        const camerasPath = resolveTaskFile('cameras.json');
+        const imagesPath = resolveTaskFile('images.json');
+        const coordsPath = resolveTaskFile('odm_georeferencing', 'coords.txt');
+
+        const stats = statsPath ? this.readJsonFileSafe(statsPath) : null;
+        const shots = shotsPath ? this.readJsonFileSafe(shotsPath) : null;
+        const bounds = boundsPath ? this.readJsonFileSafe(boundsPath) : null;
+        const cameras = camerasPath ? this.readJsonFileSafe(camerasPath) : null;
+        const images = imagesPath ? this.readJsonFileSafe(imagesPath) : null;
+
+        let projSummary: string | null = null;
+        if (coordsPath) {
+            try {
+                const lines = fs.readFileSync(coordsPath, 'utf-8').split(/\r?\n/).filter(Boolean);
+                projSummary = lines.slice(0, 2).join(' / ') || null;
+            } catch {}
+        }
+
+        const {
+            hasPointcloudTiles,
+            hasModelTiles,
+            hasGlb,
+            hasDsm,
+            hasDtm,
+            urls,
+        } = inspected;
+
+        // 查找已归档的 charts 或仍驻留缓存的 opensfm/stats/*.png
+        let chartBaseUrl = `${urlPrefix}/odm_report/charts`;
+        let chartDir = fs.existsSync(archivedChartsDir) ? archivedChartsDir : '';
+        if (!chartDir) {
+            const cacheStatsDir = path.join(cacheDir, 'opensfm', 'stats');
+            if (fs.existsSync(cacheStatsDir)) {
+                chartDir = cacheStatsDir;
+                chartBaseUrl = `${urlPrefix}/opensfm/stats`;
+            }
+        }
+
+        const charts: Record<string, string | string[]> = {};
+        if (chartDir) {
+            const pngFiles = fs.readdirSync(chartDir).filter((f) => f.toLowerCase().endsWith('.png'));
+            const findOne = (name: string) => (pngFiles.includes(name) ? `${chartBaseUrl}/${encodeURIComponent(name)}` : '');
+            const findPrefix = (prefix: string) =>
+                pngFiles.filter((f) => f.startsWith(prefix)).map((f) => `${chartBaseUrl}/${encodeURIComponent(f)}`);
+
+            if (findOne('topview.png')) charts.topview = findOne('topview.png');
+            if (findOne('overlap.png')) charts.overlap = findOne('overlap.png');
+            if (findOne('overlap_diagram_legend.png')) charts.overlapLegend = findOne('overlap_diagram_legend.png');
+            if (findOne('dsm.png')) charts.dsm = findOne('dsm.png');
+            if (findOne('dtm.png')) charts.dtm = findOne('dtm.png');
+            if (findOne('dsm_gradient.png')) charts.dsmGradient = findOne('dsm_gradient.png');
+            if (findOne('matchgraph.png')) charts.matchgraph = findOne('matchgraph.png');
+            if (findOne('residual_histogram.png')) charts.residualHistogram = findOne('residual_histogram.png');
+
+            const heatmaps = findPrefix('heatmap_');
+            if (heatmaps.length > 0) charts.heatmaps = heatmaps;
+            const residuals = findPrefix('residuals_');
+            if (residuals.length > 0) charts.residuals = residuals;
+        }
+
+        return {
+            task: {
+                id: task.id,
+                name: task.name,
+                flightId: task.flightId,
+                status: task.status,
+                photoCount: task.photoCount,
+                processingTime: task.processingTime,
+                odmUuid: task.odmUuid,
+                options: task.options,
+                createdAt: task.createdAt,
+            },
+            projSummary,
+            stats,
+            shots,
+            bounds,
+            cameras,
+            images,
+            assets: {
+                orthophotoPng: urls.orthophotoPng,
+                orthophotoTif: urls.orthophotoTif,
+                orthophotoTiles: urls.orthophotoTiles,
+                dsmTiles: urls.dsmTiles,
+                dtmTiles: urls.dtmTiles,
+                shotsGeojson: urls.shotsGeojson,
+                reportPdf: urls.reportPdf,
+                hasModelTiles,
+                hasPointcloudTiles,
+                hasGlb,
+                hasDsm,
+                hasDtm,
+                charts,
+            },
+        };
     }
 
     /**

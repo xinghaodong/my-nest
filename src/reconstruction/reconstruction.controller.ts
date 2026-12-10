@@ -74,6 +74,15 @@ export class ReconstructionController {
     }
 
     /**
+     * 获取任务的结构化中文质检报告数据
+     */
+    @Public()
+    @Get('report/:id')
+    async getReport(@Param('id') id: string) {
+        return this.reconstructionService.getTaskReport(id);
+    }
+
+    /**
      * 手动取消进行中的任务
      */
     @Public()
