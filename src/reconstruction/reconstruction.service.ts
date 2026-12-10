@@ -16,6 +16,10 @@ import {
     validateAndNormalizeOdmOptions,
 } from './odm-options.catalog';
 import { SseService } from '../common/sse/sse.service';
+import {
+    generateTerrainTilesForTask,
+    sampleDemAtLonLat,
+} from './terrain-tiles.helper';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import AdmZip = require('adm-zip');
@@ -28,6 +32,7 @@ const ARCHIVE_DIRS = [
     'orthophoto_tiles',
     'dsm_tiles',
     'dtm_tiles',
+    'terrain_tiles',
     'odm_georeferencing',
     'odm_report',
 ];
@@ -42,6 +47,7 @@ export class ReconstructionService implements OnModuleInit {
     /** NodeODM 缓存之外的成果归档目录（静态托管根目录，不受引擎清理策略影响） */
     private modelsDir: string;
     private activePollers = new Map<string, NodeJS.Timeout>();
+    private activeTerrainJobs = new Map<string, Promise<any>>();
     private engineOptionsCache: {
         fetchedAt: number;
         payload: {
@@ -169,6 +175,7 @@ export class ReconstructionService implements OnModuleInit {
             options: {
                 quality: (odmOptions['feature-quality'] as string) || dto.quality || 'low',
                 withDem: Boolean(odmOptions.dsm || odmOptions.dtm || dto.withDem),
+                terrainMaxZoom: dto.terrainMaxZoom,
                 odmOptions,
             },
         });
@@ -401,14 +408,29 @@ export class ReconstructionService implements OnModuleInit {
                     this.logger.log(`🎉 [${taskId}] 三维重建成功！耗时: ${processingTimeSec} 秒，模型: ${tilesetUrl}`);
 
                     const completedTask = await this.taskRepo.findOne({ where: { id: taskId } });
-                    this.notifyTaskEvent('task_completed', completedTask || {
-                        id: taskId,
-                        status: ReconstructionStatus.SUCCESS,
-                        progress: 100,
-                        stage: '三维重建全部完成',
-                        processingTime: processingTimeSec,
-                        tilesetUrl,
-                    });
+                    const completedInfo = this.inspectTaskArtifacts(odmUuid);
+                    const willSliceTerrain = Boolean(completedInfo && (completedInfo.hasDtm || completedInfo.hasDsm));
+                    this.notifyTaskEvent(
+                        'task_completed',
+                        completedTask
+                            ? { ...completedTask, artifacts: completedInfo?.urls || null, terrainSlicing: willSliceTerrain }
+                            : {
+                                  id: taskId,
+                                  status: ReconstructionStatus.SUCCESS,
+                                  progress: 100,
+                                  stage: '三维重建全部完成',
+                                  processingTime: processingTimeSec,
+                                  tilesetUrl,
+                                  artifacts: completedInfo?.urls || null,
+                                  terrainSlicing: willSliceTerrain,
+                              },
+                    );
+
+                    // 后台全自动串行执行 Quantized-Mesh 地形离线切片（不阻塞主建模成功状态返回）
+                    if (willSliceTerrain) {
+                        const configuredMaxZoom = completedTask?.options?.terrainMaxZoom;
+                        void this.triggerTerrainTilesBackground(taskId, odmUuid, false, configuredMaxZoom);
+                    }
                     return;
                 }
 
@@ -644,6 +666,10 @@ export class ReconstructionService implements OnModuleInit {
         const hasGlb = Boolean(resolveTaskFile('odm_texturing', 'odm_textured_model_geo.glb'));
         const hasDsm = Boolean(resolveTaskFile('odm_dem', 'dsm.tif'));
         const hasDtm = Boolean(resolveTaskFile('odm_dem', 'dtm.tif'));
+        const hasTerrainDtm = Boolean(resolveTaskFile('terrain_tiles', 'dtm', 'layer.json'));
+        const hasTerrainDsm = Boolean(resolveTaskFile('terrain_tiles', 'dsm', 'layer.json'));
+        const hasTerrainDtmExtent = Boolean(resolveTaskFile('terrain_tiles', 'dtm', 'extent.json'));
+        const hasTerrainDsmExtent = Boolean(resolveTaskFile('terrain_tiles', 'dsm', 'extent.json'));
         const hasShotsGeojson = Boolean(resolveTaskFile('odm_report', 'shots.geojson'));
 
         return {
@@ -662,6 +688,8 @@ export class ReconstructionService implements OnModuleInit {
             hasGlb,
             hasDsm,
             hasDtm,
+            hasTerrainDtm,
+            hasTerrainDsm,
             hasShotsGeojson,
             urls: {
                 orthophotoPng: hasOrthoPng ? `${urlPrefix}/odm_orthophoto/odm_orthophoto.png` : null,
@@ -669,6 +697,12 @@ export class ReconstructionService implements OnModuleInit {
                 orthophotoTiles: hasOrthoTiles ? `${urlPrefix}/orthophoto_tiles` : null,
                 dsmTiles: hasDsmTiles ? `${urlPrefix}/dsm_tiles` : null,
                 dtmTiles: hasDtmTiles ? `${urlPrefix}/dtm_tiles` : null,
+                terrainDtm: hasTerrainDtm ? `${urlPrefix}/terrain_tiles/dtm` : null,
+                terrainDsm: hasTerrainDsm ? `${urlPrefix}/terrain_tiles/dsm` : null,
+                terrainDtmExtent: hasTerrainDtmExtent ? `${urlPrefix}/terrain_tiles/dtm/extent.json` : null,
+                terrainDsmExtent: hasTerrainDsmExtent ? `${urlPrefix}/terrain_tiles/dsm/extent.json` : null,
+                hasDtm,
+                hasDsm,
                 reportPdf: hasReportPdf ? `${urlPrefix}/odm_report/report.pdf` : null,
                 modelTiles: hasModelTiles ? `${urlPrefix}/3d_tiles/model/tileset.json` : null,
                 pointcloudTiles: hasPointcloudTiles ? `${urlPrefix}/3d_tiles/pointcloud/tileset.json` : null,
@@ -704,6 +738,7 @@ export class ReconstructionService implements OnModuleInit {
             return {
                 ...task,
                 artifacts: info?.urls || null,
+                terrainSlicing: this.activeTerrainJobs.has(task.odmUuid),
             };
         });
         return { list, total, page, pageSize };
@@ -826,6 +861,10 @@ export class ReconstructionService implements OnModuleInit {
                 orthophotoTiles: urls.orthophotoTiles,
                 dsmTiles: urls.dsmTiles,
                 dtmTiles: urls.dtmTiles,
+                terrainDtm: urls.terrainDtm,
+                terrainDsm: urls.terrainDsm,
+                terrainDtmExtent: urls.terrainDtmExtent,
+                terrainDsmExtent: urls.terrainDsmExtent,
                 shotsGeojson: urls.shotsGeojson,
                 reportPdf: urls.reportPdf,
                 hasModelTiles,
@@ -836,6 +875,97 @@ export class ReconstructionService implements OnModuleInit {
                 charts,
             },
         };
+    }
+
+    /**
+     * 触发后台离线地形切片（ctb-tile Quantized-Mesh），支持并发去重、进度事件广播与最大层级参数
+     */
+    async triggerTerrainTilesBackground(
+        taskId: string,
+        odmUuid: string,
+        force = false,
+        maxZoom?: number,
+    ) {
+        if (this.activeTerrainJobs.has(odmUuid)) {
+            return this.activeTerrainJobs.get(odmUuid);
+        }
+
+        const archiveDir = path.join(this.modelsDir, odmUuid);
+        const cacheDir = path.join(this.odmDataDir, odmUuid);
+        const targetBase = fs.existsSync(path.join(archiveDir, 'odm_dem')) ? archiveDir : cacheDir;
+
+        const job = (async () => {
+            this.notifyTaskEvent('task_updated', {
+                id: taskId,
+                odmUuid,
+                terrainSlicing: true,
+            });
+            try {
+                const res = await generateTerrainTilesForTask(targetBase, {
+                    force,
+                    maxZoom,
+                    onKindCompleted: () => {
+                        const partial = this.inspectTaskArtifacts(odmUuid);
+                        this.notifyTaskEvent('task_updated', {
+                            id: taskId,
+                            odmUuid,
+                            terrainSlicing: true,
+                            artifacts: partial?.urls || null,
+                        });
+                    },
+                });
+                return res;
+            } catch (err: any) {
+                this.logger.warn(`⚠️ [${odmUuid}] 自动 Quantized-Mesh 地形切片失败（不影响三维成果浏览）: ${err?.message || err}`);
+                return null;
+            } finally {
+                this.activeTerrainJobs.delete(odmUuid);
+                const updated = this.inspectTaskArtifacts(odmUuid);
+                this.notifyTaskEvent('task_updated', {
+                    id: taskId,
+                    odmUuid,
+                    terrainSlicing: false,
+                    artifacts: updated?.urls || null,
+                });
+            }
+        })();
+
+        this.activeTerrainJobs.set(odmUuid, job);
+        return job;
+    }
+
+    /**
+     * 手动触发指定已完成任务的离线地形切片（兼用于历史存量任务补切）
+     */
+    async generateTerrainTilesByTaskId(id: string, force = false, maxZoom?: number) {
+        const task = await this.findOne(id);
+        if (!task.odmUuid) {
+            throw new BadRequestException('该任务尚无引擎成果目录');
+        }
+        const inspected = this.inspectTaskArtifacts(task.odmUuid);
+        if (!inspected || (!inspected.hasDtm && !inspected.hasDsm)) {
+            throw new BadRequestException('该任务未包含 odm_dem 高程数据（dtm.tif / dsm.tif），无法切地形瓦片');
+        }
+        const targetMaxZoom = Number.isFinite(maxZoom) ? maxZoom : task.options?.terrainMaxZoom;
+        const res = await this.triggerTerrainTilesBackground(task.id, task.odmUuid, force, targetMaxZoom);
+        const updated = this.inspectTaskArtifacts(task.odmUuid);
+        return {
+            success: Boolean(res),
+            artifacts: updated?.urls || null,
+            meta: res,
+        };
+    }
+
+    /**
+     * 单点经纬度高程查询：返回 DTM 地面海拔、DSM 表面海拔与地物净高 (DSM - DTM)
+     */
+    async sampleDemElevation(odmUuid: string, lon: number, lat: number) {
+        if (!odmUuid || !Number.isFinite(lon) || !Number.isFinite(lat)) {
+            throw new BadRequestException('经纬度参数不合法');
+        }
+        const archiveDir = path.join(this.modelsDir, odmUuid);
+        const cacheDir = path.join(this.odmDataDir, odmUuid);
+        return sampleDemAtLonLat([archiveDir, cacheDir], lon, lat);
     }
 
     /**

@@ -83,6 +83,37 @@ export class ReconstructionController {
     }
 
     /**
+     * 手动或补齐生成离线 Quantized-Mesh 地形瓦片
+     */
+    @Public()
+    @Post('terrain/:id/generate')
+    async generateTerrain(
+        @Param('id') id: string,
+        @Query('force') force?: string,
+        @Query('maxZoom') maxZoom?: string,
+    ) {
+        const parsedMaxZoom = maxZoom ? Number(maxZoom) : undefined;
+        return this.reconstructionService.generateTerrainTilesByTaskId(
+            id,
+            force === 'true' || force === '1',
+            Number.isFinite(parsedMaxZoom) ? parsedMaxZoom : undefined,
+        );
+    }
+
+    /**
+     * 鼠标悬停单点查询 DTM / DSM / 地物净高
+     */
+    @Public()
+    @Get('dem-sample/:odmUuid')
+    async sampleDem(
+        @Param('odmUuid') odmUuid: string,
+        @Query('lon') lon: string,
+        @Query('lat') lat: string,
+    ) {
+        return this.reconstructionService.sampleDemElevation(odmUuid, Number(lon), Number(lat));
+    }
+
+    /**
      * 手动取消进行中的任务
      */
     @Public()

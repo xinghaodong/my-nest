@@ -24,12 +24,30 @@ async function bootstrap() {
         credentials: true,
     });
 
-    // 静态资源跨域与缓存响应头配置（解决 Cesium 3D Tiles / b3dm 跨域问题）
+    // 静态资源跨域与缓存响应头配置（解决 Cesium 3D Tiles / b3dm / quantized-mesh .terrain 跨域与 gzip 解析问题）
     const staticOptions = {
-        setHeaders: (res: any) => {
+        setHeaders: (res: any, filePath: string) => {
             res.setHeader('Access-Control-Allow-Origin', '*');
             res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
             res.setHeader('Access-Control-Allow-Headers', '*');
+            if (typeof filePath === 'string') {
+                const lower = filePath.toLowerCase();
+                if (lower.endsWith('.terrain')) {
+                    res.setHeader('Content-Type', 'application/vnd.quantized-mesh');
+                    // ctb-tile 输出的 .terrain 默认为 gzip 压缩二进制，若未带 Content-Encoding: gzip，浏览器不会自动解压
+                    try {
+                        const fd = fs.openSync(filePath, 'r');
+                        const head = Buffer.alloc(2);
+                        const bytesRead = fs.readSync(fd, head, 0, 2, 0);
+                        fs.closeSync(fd);
+                        if (bytesRead === 2 && head[0] === 0x1f && head[1] === 0x8b) {
+                            res.setHeader('Content-Encoding', 'gzip');
+                        }
+                    } catch {}
+                } else if (lower.endsWith('layer.json') || lower.endsWith('extent.json')) {
+                    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+                }
+            }
         },
     };
 
