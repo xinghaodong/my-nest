@@ -11,8 +11,168 @@ const proj4 = require('proj4');
 
 const execFileAsync = promisify(execFile);
 const logger = new Logger('TerrainTilesHelper');
+const DEFAULT_CTB_IMAGE = 'tumgis/ctb-quantized-mesh';
+const DEFAULT_PREFLIGHT_TTL_MS = 60 * 1000;
 
 export type DemKind = 'dtm' | 'dsm';
+
+export type DockerPreflightCode =
+    | 'ok'
+    | 'docker_missing'
+    | 'daemon_stopped'
+    | 'permission_denied'
+    | 'image_missing'
+    | 'timeout'
+    | 'unknown';
+
+export interface DockerTerrainPreflightResult {
+    ok: boolean;
+    code: DockerPreflightCode;
+    reason: string | null;
+    ctbImage: string;
+    checkedAt: number;
+}
+
+const dockerPreflightCache = new Map<string, DockerTerrainPreflightResult>();
+
+function extractExecErrorText(err: any): string {
+    return [err?.code, err?.stderr, err?.message, err?.stdout]
+        .filter((v) => typeof v === 'string' && v.trim().length > 0)
+        .join(' | ');
+}
+
+/**
+ * 兼容 Windows Docker Desktop 与 Linux Docker Engine 的统一错误分类与中文映射
+ */
+export function classifyDockerTerrainError(
+    err: any,
+    ctbImage = DEFAULT_CTB_IMAGE,
+): { code: DockerPreflightCode; reason: string } {
+    const rawText = extractExecErrorText(err);
+    const lower = rawText.toLowerCase();
+
+    if (
+        (err?.killed && err?.signal === 'SIGTERM') ||
+        err?.code === 'ETIMEDOUT' ||
+        lower.includes('timed out')
+    ) {
+        return {
+            code: 'timeout',
+            reason: 'Docker 探测或切片命令超时，请检查本机 Docker 服务状态与网络环境',
+        };
+    }
+
+    if (
+        err?.code === 'ENOENT' ||
+        lower.includes('command not found') ||
+        lower.includes('not recognized as an internal or external command') ||
+        lower.includes('executable file not found')
+    ) {
+        return {
+            code: 'docker_missing',
+            reason: '未检测到 Docker CLI，请先安装 Docker（Windows 安装 Docker Desktop；Linux 安装 docker-ce）',
+        };
+    }
+
+    if (
+        lower.includes('permission denied') ||
+        lower.includes('access is denied') ||
+        lower.includes('operation not permitted')
+    ) {
+        return {
+            code: 'permission_denied',
+            reason: '当前服务进程无权限访问 Docker（Linux 请将运行用户加入 docker 组或检查 /var/run/docker.sock 权限）',
+        };
+    }
+
+    if (
+        lower.includes('unable to find image') ||
+        lower.includes('no such image') ||
+        lower.includes('pull access denied') ||
+        lower.includes('repository does not exist') ||
+        (lower.includes('manifest') && lower.includes('not found'))
+    ) {
+        return {
+            code: 'image_missing',
+            reason: `缺少地形切片镜像 ${ctbImage}，请先执行: docker pull ${ctbImage}`,
+        };
+    }
+
+    if (
+        lower.includes('is the docker daemon running') ||
+        lower.includes('cannot connect to the docker daemon') ||
+        lower.includes('/var/run/docker.sock') ||
+        lower.includes('connection refused') ||
+        lower.includes('dockerdesktoplinuxengine') ||
+        lower.includes('pipe/docker_engine') ||
+        lower.includes('dockerdesktop') ||
+        lower.includes('error during connect') ||
+        lower.includes('the system cannot find the file specified')
+    ) {
+        return {
+            code: 'daemon_stopped',
+            reason: 'Docker 服务未启动（Windows 请先打开 Docker Desktop；Linux 请执行 systemctl start docker）',
+        };
+    }
+
+    const firstLine = (err?.stderr || err?.message || '未知错误')
+        .toString()
+        .split(/\r?\n/)
+        .map((s: string) => s.trim())
+        .find(Boolean) || '未知错误';
+    return {
+        code: 'unknown',
+        reason: `Docker 地形切片环境异常: ${firstLine}`,
+    };
+}
+
+/**
+ * 地形切片前预检 Docker 守护进程及 ctb 镜像可用性（支持短时缓存，兼容 Windows / Linux）
+ */
+export async function checkDockerTerrainEnv(options: {
+    ctbImage?: string;
+    forceRefresh?: boolean;
+    cacheTtlMs?: number;
+} = {}): Promise<DockerTerrainPreflightResult> {
+    const ctbImage = options.ctbImage || process.env.TERRAIN_CTB_IMAGE || DEFAULT_CTB_IMAGE;
+    const ttl = options.cacheTtlMs ?? DEFAULT_PREFLIGHT_TTL_MS;
+    const now = Date.now();
+    const cached = dockerPreflightCache.get(ctbImage);
+    if (!options.forceRefresh && cached && now - cached.checkedAt < ttl) {
+        return cached;
+    }
+
+    const buildResult = (ok: boolean, code: DockerPreflightCode, reason: string | null): DockerTerrainPreflightResult => {
+        const res: DockerTerrainPreflightResult = { ok, code, reason, ctbImage, checkedAt: Date.now() };
+        dockerPreflightCache.set(ctbImage, res);
+        return res;
+    };
+
+    try {
+        await execFileAsync('docker', ['info', '--format', '{{.ServerVersion}}'], {
+            timeout: 5000,
+            maxBuffer: 1024 * 1024,
+        });
+    } catch (err: any) {
+        const classified = classifyDockerTerrainError(err, ctbImage);
+        return buildResult(false, classified.code, classified.reason);
+    }
+
+    try {
+        await execFileAsync('docker', ['image', 'inspect', ctbImage, '--format', '{{.Id}}'], {
+            timeout: 5000,
+            maxBuffer: 1024 * 1024,
+        });
+    } catch (err: any) {
+        const classified = classifyDockerTerrainError(err, ctbImage);
+        if (classified.code === 'unknown') {
+            return buildResult(false, 'image_missing', `缺少地形切片镜像 ${ctbImage}，请先执行: docker pull ${ctbImage}`);
+        }
+        return buildResult(false, classified.code, classified.reason);
+    }
+
+    return buildResult(true, 'ok', null);
+}
 
 export interface TerrainExtentMeta {
     kind: DemKind;
@@ -216,6 +376,15 @@ async function buildFilledBackgroundAsc(
     };
 }
 
+async function runDockerOrThrow(args: string[], timeoutMs: number, ctbImage: string): Promise<void> {
+    try {
+        await execFileAsync('docker', args, { maxBuffer: 20 * 1024 * 1024, timeout: timeoutMs });
+    } catch (err: any) {
+        const classified = classifyDockerTerrainError(err, ctbImage);
+        throw new Error(classified.reason);
+    }
+}
+
 /**
  * 生成单个 DEM (dtm 或 dsm) 的离线 Quantized-Mesh 地形瓦片目录
  */
@@ -237,8 +406,7 @@ async function sliceSingleDemToQuantizedMesh(
         const dockerVol = `${workDir}:/data`;
 
         // 1. 重投影为 EPSG:4326 经纬度 GeoTIFF
-        await execFileAsync(
-            'docker',
+        await runDockerOrThrow(
             [
                 'run',
                 '--rm',
@@ -258,7 +426,8 @@ async function sliceSingleDemToQuantizedMesh(
                 `/data/${kind}.tif`,
                 `/data/${kind}_4326.tif`,
             ],
-            { maxBuffer: 20 * 1024 * 1024, timeout: 10 * 60 * 1000 },
+            10 * 60 * 1000,
+            ctbImage,
         );
 
         const tif4326Path = path.join(workDir, `${kind}_4326.tif`);
@@ -296,10 +465,10 @@ async function sliceSingleDemToQuantizedMesh(
             `ctb-tile -f Mesh -C -N -l -s ${maxZoom} -e 0 -o /data/out /data/${kind}_solid.tif`,
         ].join(' && ');
 
-        await execFileAsync(
-            'docker',
+        await runDockerOrThrow(
             ['run', '--rm', '-v', dockerVol, ctbImage, 'sh', '-c', shellCmd],
-            { maxBuffer: 20 * 1024 * 1024, timeout: 15 * 60 * 1000 },
+            15 * 60 * 1000,
+            ctbImage,
         );
 
         const outDir = path.join(workDir, 'out');
@@ -361,8 +530,9 @@ export async function generateTerrainTilesForTask(
         onKindCompleted?: (kind: DemKind, meta: TerrainExtentMeta) => void | Promise<void>;
     } = {},
 ): Promise<{ dtm: TerrainExtentMeta | null; dsm: TerrainExtentMeta | null }> {
-    const ctbImage = options.ctbImage || process.env.TERRAIN_CTB_IMAGE || 'tumgis/ctb-quantized-mesh';
+    const ctbImage = options.ctbImage || process.env.TERRAIN_CTB_IMAGE || DEFAULT_CTB_IMAGE;
     const result: { dtm: TerrainExtentMeta | null; dsm: TerrainExtentMeta | null } = { dtm: null, dsm: null };
+    let dockerVerified = false;
 
     for (const kind of ['dtm', 'dsm'] as DemKind[]) {
         const sourceTif = path.join(taskBaseDir, 'odm_dem', `${kind}.tif`);
@@ -377,6 +547,17 @@ export async function generateTerrainTilesForTask(
                 result[kind] = JSON.parse(fs.readFileSync(extentPath, 'utf-8')) as TerrainExtentMeta;
                 continue;
             } catch {}
+        }
+
+        if (!dockerVerified) {
+            const envCheck = await checkDockerTerrainEnv({
+                ctbImage,
+                forceRefresh: Boolean(options.force),
+            });
+            if (!envCheck.ok) {
+                throw new Error(envCheck.reason || 'Docker 地形切片环境不可用');
+            }
+            dockerVerified = true;
         }
 
         const meta = await sliceSingleDemToQuantizedMesh(sourceTif, targetDir, kind, ctbImage, options.maxZoom);

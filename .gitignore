@@ -57,9 +57,11 @@ pids
 report.[0-9]*.[0-9]*.[0-9]*.[0-9]*.json
 
 # OpenDroneMap 实景三维产物与原始图片（避免推送到 GitHub 导致大文件仓库膨胀）
+# 注意：脚本（compress-3dtiles-ktx2.mjs 等）与 bin/gltfpack 需要提交，只排除数据与测试产物
 odm-demo/odm_data/
 odm-demo/images/
 odm-demo/img/
+odm-demo/test/
 odm-demo/*.zip
 
 # 本地 Node 版本管理配置 (避免不同电脑环境冲突)

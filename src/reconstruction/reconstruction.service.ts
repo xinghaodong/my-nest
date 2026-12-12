@@ -17,12 +17,29 @@ import {
 } from './odm-options.catalog';
 import { SseService } from '../common/sse/sse.service';
 import {
+    checkDockerTerrainEnv,
+    classifyDockerTerrainError,
+    DockerTerrainPreflightResult,
     generateTerrainTilesForTask,
     sampleDemAtLonLat,
 } from './terrain-tiles.helper';
+import {
+    cleanupStaleTmpUploads,
+    collectUploadedImagesManifest,
+    ensureSafeSubpath,
+    extractZipStreaming,
+    isAllowedAerialImage,
+    mergeChunkFilesStreaming,
+    safeMoveFile,
+} from './upload-stream.helper';
+import {
+    archiveAndMergeSubmodelModels,
+    findSubmodelModelDirs,
+    repairArchivedSplitModelTilesetIfNeeded,
+} from './tileset-merge.helper';
+import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import AdmZip = require('adm-zip');
 
 /** 归档白名单：仅保留对外预览与下载所需的精炼成果，中间产物一律不搬 */
 const ARCHIVE_DIRS = [
@@ -47,11 +64,13 @@ export class ReconstructionService implements OnModuleInit {
     /** NodeODM 缓存之外的成果归档目录（静态托管根目录，不受引擎清理策略影响） */
     private modelsDir: string;
     private activePollers = new Map<string, NodeJS.Timeout>();
-    private activeTerrainJobs = new Map<string, Promise<any>>();
+    private activeTerrainJobs = new Map<string, Promise<{ result: any; error: string | null }>>();
+    private terrainErrors = new Map<string, string>();
     private engineOptionsCache: {
         fetchedAt: number;
         payload: {
             source: 'live' | 'fallback';
+            dockerTerrain?: DockerTerrainPreflightResult;
             groups: OdmOptionGroupMeta[];
             options: OdmOptionSchemaItem[];
             blocked: string[];
@@ -98,41 +117,91 @@ export class ReconstructionService implements OnModuleInit {
         this.logger.log(`📁 NodeODM 引擎缓存目录: ${this.odmDataDir}`);
         this.logger.log(`📁 成果归档目录 (对外托管): ${this.modelsDir}`);
         this.logger.log('📡 实景三维事件已接入统一 SSE 总线 (/api/sse/stream, event: reconstruction)');
+        try {
+            const rootUploadDir = path.resolve(process.cwd(), 'uploads/reconstruction');
+            const cleaned = cleanupStaleTmpUploads(rootUploadDir);
+            if (cleaned > 0) {
+                this.logger.log(`🧹 启动清理过期临时上传碎片目录: ${cleaned} 个`);
+            }
+        } catch {}
+        // 修复历史归档分块任务缺失的根级 3D Tiles tileset.json（如从缓存抢救出的 submodels 目录）
+        this.repairExistingSplitArchives();
+        // 启动非阻塞环境自检（仅打日志告警，不影响远程 ODM 或历史成果预览）
+        void this.probeRuntimeEnvironment();
         // 服务重启后，自动尝试恢复之前未完成任务的轮询监听
         this.resumeUnfinishedTasks();
     }
 
     /**
-     * 获取 NodeODM 引擎参数定义（带中文说明、分组与安全白名单）
+     * 启动时非阻塞探测 NodeODM 连通性与本地 Docker 地形切片环境
+     */
+    private async probeRuntimeEnvironment() {
+        try {
+            const odmRes = await fetch(`${this.odmUrl}/options`, {
+                signal: AbortSignal.timeout(2500),
+            });
+            if (odmRes.ok) {
+                this.logger.log(`✔ NodeODM 引擎在线 (${this.odmUrl})`);
+            } else {
+                this.logger.warn(`⚠️ NodeODM 引擎返回异常状态 (${odmRes.status})，新建三维重建任务可能受影响`);
+            }
+        } catch (err: any) {
+            this.logger.warn(
+                `⚠️ 启动自检未连接到 NodeODM 引擎 (${this.odmUrl}): ${err?.message || err}（若使用 Docker 部署请确认容器已启动）`,
+            );
+        }
+
+        // const dockerEnv = await checkDockerTerrainEnv({ forceRefresh: true });
+        // if (dockerEnv.ok) {
+        //     this.logger.log(`✔ 本地地形切片 Docker 环境就绪 (镜像: ${dockerEnv.ctbImage})`);
+        // } else {
+        //     this.logger.warn(`⚠️ 启动自检本地地形切片不可用: ${dockerEnv.reason}`);
+        // }
+    }
+
+    /**
+     * 获取 NodeODM 引擎参数定义（带中文说明、分组、安全白名单及实时环境探测状态）
      */
     async getEngineOptions(forceRefresh = false): Promise<{
         source: 'live' | 'fallback';
+        dockerTerrain?: DockerTerrainPreflightResult;
         groups: OdmOptionGroupMeta[];
         options: OdmOptionSchemaItem[];
         blocked: string[];
     }> {
         const now = Date.now();
         if (!forceRefresh && this.engineOptionsCache && now - this.engineOptionsCache.fetchedAt < 5 * 60 * 1000) {
-            return this.engineOptionsCache.payload;
+            const dockerTerrain = await checkDockerTerrainEnv({ forceRefresh: false });
+            return {
+                ...this.engineOptionsCache.payload,
+                dockerTerrain,
+            };
         }
 
         let rawOptions: RawNodeOdmOption[] | null = null;
         let source: 'live' | 'fallback' = 'live';
 
-        try {
-            const res = await fetch(`${this.odmUrl}/options`, {
-                signal: AbortSignal.timeout(4000),
-            });
-            if (res.ok) {
-                const json = await res.json();
-                if (Array.isArray(json) && json.length > 0) {
-                    rawOptions = json as RawNodeOdmOption[];
+        const [odmOutcome, dockerTerrain] = await Promise.all([
+            (async () => {
+                try {
+                    const res = await fetch(`${this.odmUrl}/options`, {
+                        signal: AbortSignal.timeout(2500),
+                    });
+                    if (res.ok) {
+                        const json = await res.json();
+                        if (Array.isArray(json) && json.length > 0) {
+                            return json as RawNodeOdmOption[];
+                        }
+                    }
+                } catch (err: any) {
+                    this.logger.warn(`拉取 NodeODM /options 失败，回退内置元数据: ${err?.message || err}`);
                 }
-            }
-        } catch (err: any) {
-            this.logger.warn(`拉取 NodeODM /options 失败，回退内置元数据: ${err?.message || err}`);
-        }
+                return null;
+            })(),
+            checkDockerTerrainEnv({ forceRefresh }),
+        ]);
 
+        rawOptions = odmOutcome;
         if (!rawOptions) {
             rawOptions = FALLBACK_RAW_NODEODM_OPTIONS;
             source = 'fallback';
@@ -140,6 +209,7 @@ export class ReconstructionService implements OnModuleInit {
 
         const payload = {
             source,
+            dockerTerrain,
             groups: ODM_OPTION_GROUPS,
             options: enrichNodeOdmOptions(rawOptions),
             blocked: Array.from(BLOCKED_ODM_OPTION_NAMES),
@@ -151,82 +221,609 @@ export class ReconstructionService implements OnModuleInit {
         return payload;
     }
 
+    private async createAndPersistTaskRecord(
+        dto: Partial<CreateTaskDto>,
+        fallbackName: string,
+        initialStatus: ReconstructionStatus,
+        initialStage: string,
+        extraOptions: Record<string, any> = {},
+    ): Promise<ReconstructionTask> {
+        const engineMeta = await this.getEngineOptions();
+        const odmOptions = validateAndNormalizeOdmOptions(dto.odmOptions, engineMeta.options);
+        const taskName = dto.name || fallbackName || `航拍三维建模_${Date.now()}`;
+
+        const task = this.taskRepo.create({
+            name: taskName,
+            flightId: dto.flightId,
+            engineMode: dto.engineMode || 'auto',
+            status: initialStatus,
+            progress: 0,
+            stage: initialStage,
+            options: {
+                quality: (odmOptions['feature-quality'] as string) || dto.quality || 'low',
+                withDem: Boolean(odmOptions.dsm || odmOptions.dtm || dto.withDem),
+                terrainMaxZoom: dto.terrainMaxZoom,
+                odmOptions,
+                ...extraOptions,
+            },
+        });
+        return this.taskRepo.save(task);
+    }
+
     /**
-     * 接收上传的 ZIP 压缩包，创建并立即启动异步三维重建流水线
+     * 接收上传的 ZIP 压缩包，创建并立即启动异步三维重建流水线（支持磁盘流式搬运，零大内存开销）
      */
     async createTaskFromZip(file: Express.Multer.File, dto: CreateTaskDto): Promise<ReconstructionTask> {
         if (!file) {
             throw new BadRequestException('请上传包含无人机航拍相片的 ZIP 压缩包');
         }
 
-        const engineMeta = await this.getEngineOptions();
-        const odmOptions = validateAndNormalizeOdmOptions(dto.odmOptions, engineMeta.options);
+        let savedTask: ReconstructionTask;
+        try {
+            savedTask = await this.createAndPersistTaskRecord(
+                dto,
+                path.parse(file.originalname).name,
+                ReconstructionStatus.PENDING,
+                '等待流式解压相片',
+                { _uploadMode: 'zip' },
+            );
 
-        const taskName = dto.name || path.parse(file.originalname).name || `航拍三维建模_${Date.now()}`;
+            const taskDir = path.resolve(process.cwd(), 'uploads/reconstruction', savedTask.id);
+            const imagesDir = path.join(taskDir, 'images');
+            fs.mkdirSync(imagesDir, { recursive: true });
 
-        // 1. 在数据库中创建任务初始记录
-        const task = this.taskRepo.create({
-            name: taskName,
-            flightId: dto.flightId,
-            engineMode: dto.engineMode || 'auto',
-            status: ReconstructionStatus.PENDING,
-            progress: 0,
-            stage: '等待解压相片',
-            options: {
-                quality: (odmOptions['feature-quality'] as string) || dto.quality || 'low',
-                withDem: Boolean(odmOptions.dsm || odmOptions.dtm || dto.withDem),
-                terrainMaxZoom: dto.terrainMaxZoom,
-                odmOptions,
-            },
-        });
-        const savedTask = await this.taskRepo.save(task);
+            const zipPath = path.join(taskDir, 'package.zip');
+            if (file.path) {
+                await safeMoveFile(file.path, zipPath);
+            } else if (file.buffer) {
+                fs.writeFileSync(zipPath, file.buffer);
+            } else {
+                throw new BadRequestException('上传文件内容为空');
+            }
 
-        // 2. 准备该任务的专属磁盘工作目录
+            savedTask.zipPath = zipPath;
+            savedTask.imagesDir = imagesDir;
+            await this.taskRepo.save(savedTask);
+
+            this.notifyTaskEvent('task_created', savedTask);
+
+            this.executeReconstructionPipeline(savedTask.id).catch((err) => {
+                this.logger.error(`❌ 任务 [${savedTask.id}] 流水线执行抛出异常: ${err.message}`, err.stack);
+            });
+
+            return savedTask;
+        } catch (err) {
+            if (file?.path) {
+                try {
+                    if (fs.existsSync(file.path)) fs.unlinkSync(file.path);
+                } catch {}
+            }
+            throw err;
+        }
+    }
+
+    /**
+     * 文件夹/多图直传：初始化草稿任务（支持分批上传与断点续传）
+     */
+    async initFolderDraftTask(dto: CreateTaskDto) {
+        const savedTask = await this.createAndPersistTaskRecord(
+            dto,
+            `航拍目录建模_${Date.now()}`,
+            ReconstructionStatus.PENDING,
+            '等待上传相片 (支持断点续传)',
+            { _uploadMode: 'folder', _uploadPending: true },
+        );
+
         const taskDir = path.resolve(process.cwd(), 'uploads/reconstruction', savedTask.id);
         const imagesDir = path.join(taskDir, 'images');
         fs.mkdirSync(imagesDir, { recursive: true });
 
-        // 将上传的 zip 文件移动到任务目录
-        const zipPath = path.join(taskDir, 'package.zip');
-        fs.writeFileSync(zipPath, file.buffer || fs.readFileSync(file.path));
-
-        savedTask.zipPath = zipPath;
         savedTask.imagesDir = imagesDir;
         await this.taskRepo.save(savedTask);
-
-        // 广播新任务创建事件
         this.notifyTaskEvent('task_created', savedTask);
 
-        // 3. 异步启动重建流水线（立即返回任务基础信息给前端，不阻塞 HTTP 响应）
-        this.executeReconstructionPipeline(savedTask.id).catch((err) => {
-            this.logger.error(`❌ 任务 [${savedTask.id}] 流水线执行抛出异常: ${err.message}`, err.stack);
+        return {
+            task: savedTask,
+            taskId: savedTask.id,
+            imagesDir,
+        };
+    }
+
+    /**
+     * 文件夹/多图直传：查询已落盘的相片相对路径与大小（用于断点续传跳过）
+     */
+    async getFolderDraftUploaded(taskId: string) {
+        const task = await this.findOne(taskId);
+        const imagesDir = task.imagesDir || path.resolve(process.cwd(), 'uploads/reconstruction', taskId, 'images');
+        fs.mkdirSync(imagesDir, { recursive: true });
+        const uploadedFiles = collectUploadedImagesManifest(imagesDir);
+        return {
+            taskId: task.id,
+            status: task.status,
+            photoCount: uploadedFiles.length,
+            uploadedFiles,
+        };
+    }
+
+    /**
+     * 文件夹/多图直传：接收一批航拍相片并原子落盘，保留子目录层级
+     */
+    async uploadFolderDraftBatch(
+        taskId: string,
+        files: Express.Multer.File[],
+        rawRelativePaths?: string | string[],
+    ) {
+        const cleanupTemps = () => {
+            for (const f of files || []) {
+                if (f?.path) {
+                    try {
+                        if (fs.existsSync(f.path)) fs.unlinkSync(f.path);
+                    } catch {}
+                }
+            }
+        };
+
+        try {
+            const task = await this.findOne(taskId);
+            if (task.status !== ReconstructionStatus.PENDING || task.odmUuid) {
+                throw new BadRequestException('当前任务已启动或已结束，无法继续追加相片');
+            }
+
+            const imagesDir = task.imagesDir || path.resolve(process.cwd(), 'uploads/reconstruction', taskId, 'images');
+            fs.mkdirSync(imagesDir, { recursive: true });
+
+            let parsedPaths: string[] = [];
+            if (Array.isArray(rawRelativePaths)) {
+                parsedPaths = rawRelativePaths.map(String);
+            } else if (typeof rawRelativePaths === 'string' && rawRelativePaths.trim()) {
+                try {
+                    const maybeArr = JSON.parse(rawRelativePaths);
+                    parsedPaths = Array.isArray(maybeArr) ? maybeArr.map(String) : [rawRelativePaths];
+                } catch {
+                    parsedPaths = [rawRelativePaths];
+                }
+            }
+
+            let accepted = 0;
+            let skipped = 0;
+
+            for (let i = 0; i < files.length; i++) {
+                const file = files[i];
+                const relRaw = parsedPaths[i] || file.originalname || `image_${Date.now()}_${i}.jpg`;
+                if (!isAllowedAerialImage(relRaw)) {
+                    skipped += 1;
+                    if (file.path && fs.existsSync(file.path)) {
+                        try {
+                            fs.unlinkSync(file.path);
+                        } catch {}
+                    }
+                    continue;
+                }
+
+                const targetPath = ensureSafeSubpath(imagesDir, relRaw);
+                if (!targetPath) {
+                    throw new BadRequestException(`非法的相对文件路径: ${relRaw}`);
+                }
+
+                if (file.path) {
+                    await safeMoveFile(file.path, targetPath);
+                } else if (file.buffer) {
+                    fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+                    fs.writeFileSync(targetPath, file.buffer);
+                }
+                accepted += 1;
+            }
+
+            if (task.stage === '等待上传相片 (支持断点续传)' && accepted > 0) {
+                await this.taskRepo.update(taskId, { stage: '分批接收相片中 (支持断点续传)' });
+                this.notifyTaskEvent('task_updated', {
+                    id: taskId,
+                    status: ReconstructionStatus.PENDING,
+                    progress: 0,
+                    stage: '分批接收相片中 (支持断点续传)',
+                });
+            }
+
+            return { accepted, skipped };
+        } finally {
+            cleanupTemps();
+        }
+    }
+
+    /**
+     * 文件夹/多图直传：确认全部传完并正式触发三维重建流水线
+     */
+    async commitFolderDraftTask(taskId: string, body?: Partial<CreateTaskDto>) {
+        const task = await this.findOne(taskId);
+        if (task.status !== ReconstructionStatus.PENDING) {
+            throw new BadRequestException('该任务已进入重建流程或已结束，无需重复提交');
+        }
+
+        const imagesDir = task.imagesDir || path.resolve(process.cwd(), 'uploads/reconstruction', taskId, 'images');
+        const imagePaths = this.findImagesRecursively(imagesDir);
+        if (imagePaths.length === 0) {
+            throw new BadRequestException('尚未上传任何有效的 JPG/JPEG 航拍相片');
+        }
+
+        const nextOptions: Record<string, any> = {
+            ...(task.options || {}),
+            _uploadMode: 'folder',
+            _uploadPending: false,
+        };
+        if (body && (body.odmOptions !== undefined || body.quality !== undefined || body.withDem !== undefined || body.terrainMaxZoom !== undefined)) {
+            const engineMeta = await this.getEngineOptions();
+            const normalizedOdm = body.odmOptions !== undefined
+                ? validateAndNormalizeOdmOptions(body.odmOptions, engineMeta.options)
+                : nextOptions.odmOptions;
+            nextOptions.odmOptions = normalizedOdm;
+            nextOptions.quality = (normalizedOdm?.['feature-quality'] as string) || body.quality || nextOptions.quality || 'low';
+            nextOptions.withDem = Boolean(normalizedOdm?.dsm || normalizedOdm?.dtm || body.withDem);
+            if (body.terrainMaxZoom !== undefined) {
+                nextOptions.terrainMaxZoom = body.terrainMaxZoom;
+            }
+        }
+
+        task.name = body?.name || task.name;
+        task.flightId = body?.flightId !== undefined ? body.flightId : task.flightId;
+        task.photoCount = imagePaths.length;
+        task.imagesDir = imagesDir;
+        task.options = nextOptions;
+        task.stage = `已接收 ${imagePaths.length} 张相片，准备提交引擎...`;
+        const savedTask = await this.taskRepo.save(task);
+
+        this.notifyTaskEvent('task_updated', {
+            id: savedTask.id,
+            status: savedTask.status,
+            progress: 5,
+            photoCount: savedTask.photoCount,
+            stage: savedTask.stage,
+        });
+
+        this.executeReconstructionPipeline(savedTask.id, { skipExtract: true }).catch((err) => {
+            this.logger.error(`❌ 任务 [${savedTask.id}] 目录直传流水线执行异常: ${err.message}`, err.stack);
         });
 
         return savedTask;
     }
 
+    private resolveZipChunkDir(rawUploadId: string): { uploadId: string; chunkDir: string; metaPath: string } {
+        const clean = String(rawUploadId || '').trim();
+        if (!/^[a-zA-Z0-9_-]{8,80}$/.test(clean)) {
+            throw new BadRequestException('无效的分片会话 ID');
+        }
+        const chunksRoot = path.resolve(process.cwd(), 'uploads/reconstruction/chunks');
+        const chunkDir = path.join(chunksRoot, clean);
+        return {
+            uploadId: clean,
+            chunkDir,
+            metaPath: path.join(chunkDir, 'meta.json'),
+        };
+    }
+
+    private listUploadedChunkIndices(chunkDir: string): number[] {
+        if (!fs.existsSync(chunkDir)) return [];
+        const indices: number[] = [];
+        for (const entry of fs.readdirSync(chunkDir)) {
+            const match = /^(\d+)\.part$/.exec(entry);
+            if (match) {
+                try {
+                    const stat = fs.statSync(path.join(chunkDir, entry));
+                    if (stat.size > 0) indices.push(Number(match[1]));
+                } catch {}
+            }
+        }
+        return indices.sort((a, b) => a - b);
+    }
+
     /**
-     * 核心三维重建流水线（支持 CPU / GPU 全自动兼容）
+     * 大 ZIP 分片上传：初始化或恢复既有断点会话
      */
-    private async executeReconstructionPipeline(taskId: string) {
+    async initZipChunkUpload(body: any) {
+        const fileName = String(body?.fileName || '').trim();
+        const fileSize = Number(body?.fileSize);
+        const totalChunks = Number(body?.totalChunks);
+        const chunkSize = Number(body?.chunkSize || 10 * 1024 * 1024);
+        if (!fileName || !Number.isFinite(fileSize) || fileSize <= 0 || !Number.isInteger(totalChunks) || totalChunks <= 0) {
+            throw new BadRequestException('缺少有效的压缩包名称、大小或分片总数');
+        }
+
+        const fingerprint = String(body?.fileFingerprint || `${fileName}_${fileSize}`);
+        const uploadId = crypto.createHash('sha256').update(fingerprint).digest('hex').slice(0, 32);
+        const { chunkDir, metaPath } = this.resolveZipChunkDir(uploadId);
+
+        const engineMeta = await this.getEngineOptions();
+        const normalizedOdm = validateAndNormalizeOdmOptions(body?.odmOptions, engineMeta.options);
+
+        let resumed = false;
+        if (fs.existsSync(metaPath)) {
+            try {
+                const existing = JSON.parse(fs.readFileSync(metaPath, 'utf-8'));
+                if (
+                    existing.fileName === fileName &&
+                    Number(existing.fileSize) === fileSize &&
+                    Number(existing.totalChunks) === totalChunks
+                ) {
+                    resumed = true;
+                } else {
+                    fs.rmSync(chunkDir, { recursive: true, force: true });
+                }
+            } catch {
+                fs.rmSync(chunkDir, { recursive: true, force: true });
+            }
+        }
+
+        fs.mkdirSync(chunkDir, { recursive: true });
+        const metaPayload = {
+            uploadId,
+            fileName,
+            fileSize,
+            totalChunks,
+            chunkSize,
+            dto: {
+                name: body?.name || path.parse(fileName).name,
+                flightId: body?.flightId,
+                engineMode: body?.engineMode || 'auto',
+                quality: (normalizedOdm['feature-quality'] as string) || body?.quality || 'low',
+                withDem: Boolean(normalizedOdm.dsm || normalizedOdm.dtm || body?.withDem),
+                terrainMaxZoom: body?.terrainMaxZoom ? Number(body.terrainMaxZoom) : undefined,
+                odmOptions: normalizedOdm,
+            },
+            updatedAt: new Date().toISOString(),
+        };
+        fs.writeFileSync(metaPath, JSON.stringify(metaPayload, null, 2), 'utf-8');
+
+        const uploadedChunks = this.listUploadedChunkIndices(chunkDir);
+        return {
+            uploadId,
+            resumed,
+            totalChunks,
+            uploadedChunks,
+        };
+    }
+
+    /**
+     * 大 ZIP 分片上传：查询已上传分片列表
+     */
+    async getZipChunkStatus(rawUploadId: string) {
+        const { uploadId, chunkDir, metaPath } = this.resolveZipChunkDir(rawUploadId);
+        if (!fs.existsSync(metaPath)) {
+            throw new NotFoundException(`分片上传会话不存在或已过期: ${uploadId}`);
+        }
+        const meta = JSON.parse(fs.readFileSync(metaPath, 'utf-8'));
+        return {
+            uploadId,
+            totalChunks: meta.totalChunks,
+            uploadedChunks: this.listUploadedChunkIndices(chunkDir),
+        };
+    }
+
+    /**
+     * 大 ZIP 分片上传：保存单个分片到磁盘
+     */
+    async saveZipChunkPart(rawUploadId: string, chunkIndex: number, file: Express.Multer.File) {
+        try {
+            const { uploadId, chunkDir, metaPath } = this.resolveZipChunkDir(rawUploadId);
+            if (!fs.existsSync(metaPath)) {
+                throw new NotFoundException(`分片上传会话不存在或已过期: ${uploadId}`);
+            }
+            const meta = JSON.parse(fs.readFileSync(metaPath, 'utf-8'));
+            if (!Number.isInteger(chunkIndex) || chunkIndex < 0 || chunkIndex >= Number(meta.totalChunks)) {
+                throw new BadRequestException(`分片编号超出范围: ${chunkIndex}`);
+            }
+
+            const partPath = path.join(chunkDir, `${chunkIndex}.part`);
+            if (file.path) {
+                await safeMoveFile(file.path, partPath);
+            } else if (file.buffer) {
+                fs.writeFileSync(partPath, file.buffer);
+            } else {
+                throw new BadRequestException('分片内容为空');
+            }
+
+            return { uploadId, chunkIndex, saved: true };
+        } finally {
+            if (file?.path) {
+                try {
+                    if (fs.existsSync(file.path)) fs.unlinkSync(file.path);
+                } catch {}
+            }
+        }
+    }
+
+    /**
+     * 大 ZIP 分片上传：检验全部切片就绪并在后台流式合并、解压并启动建模
+     */
+    async completeZipChunkUpload(rawUploadId: string) {
+        const { uploadId, chunkDir, metaPath } = this.resolveZipChunkDir(rawUploadId);
+        if (!fs.existsSync(metaPath)) {
+            throw new NotFoundException(`分片上传会话不存在或已过期: ${uploadId}`);
+        }
+        const meta = JSON.parse(fs.readFileSync(metaPath, 'utf-8'));
+        const uploaded = new Set(this.listUploadedChunkIndices(chunkDir));
+        if (uploaded.size < Number(meta.totalChunks)) {
+            throw new BadRequestException(
+                `压缩包分片尚不完整（已收 ${uploaded.size}/${meta.totalChunks} 片），请先续传缺失分片`,
+            );
+        }
+
+        const dtoPayload: Partial<CreateTaskDto> = meta.dto || {};
+        const savedTask = await this.createAndPersistTaskRecord(
+            dtoPayload,
+            path.parse(meta.fileName || 'package.zip').name,
+            ReconstructionStatus.EXTRACTING,
+            '正在流式合并分片压缩包...',
+            { _uploadMode: 'zip-chunk' },
+        );
+
+        const taskDir = path.resolve(process.cwd(), 'uploads/reconstruction', savedTask.id);
+        const imagesDir = path.join(taskDir, 'images');
+        fs.mkdirSync(imagesDir, { recursive: true });
+        const zipPath = path.join(taskDir, 'package.zip');
+
+        savedTask.zipPath = zipPath;
+        savedTask.imagesDir = imagesDir;
+        savedTask.progress = 2;
+        await this.taskRepo.save(savedTask);
+
+        this.notifyTaskEvent('task_created', savedTask);
+
+        void this.mergeChunksAndRunPipeline(savedTask.id, chunkDir, Number(meta.totalChunks), zipPath);
+        return savedTask;
+    }
+
+    private async mergeChunksAndRunPipeline(
+        taskId: string,
+        chunkDir: string,
+        totalChunks: number,
+        destZipPath: string,
+    ) {
+        try {
+            await this.updateTaskStatus(taskId, ReconstructionStatus.EXTRACTING, 3, `正在流式合并 ${totalChunks} 个分片...`);
+            await mergeChunkFilesStreaming(chunkDir, totalChunks, destZipPath);
+            try {
+                fs.rmSync(chunkDir, { recursive: true, force: true });
+            } catch {}
+            this.logger.log(`✔ [${taskId}] 分片合并完毕 (${totalChunks} 片) -> ${destZipPath}`);
+            await this.executeReconstructionPipeline(taskId, { skipExtract: false });
+        } catch (err: any) {
+            this.logger.error(`❌ [${taskId}] 分片合并阶段失败: ${err?.message || err}`);
+            await this.taskRepo.update(taskId, {
+                status: ReconstructionStatus.FAILED,
+                errorMessage: err?.message || '分片合并失败',
+                stage: '分片合并失败',
+            });
+            this.notifyTaskEvent('task_failed', {
+                id: taskId,
+                status: ReconstructionStatus.FAILED,
+                errorMessage: err?.message || '分片合并失败',
+                stage: '分片合并失败',
+            });
+        }
+    }
+
+    /**
+     * 分批推送航拍图片至 NodeODM，单批限额 15 张且 <= 80MB，杜绝大数据集内存溢出
+     */
+    private async uploadImagesToNodeOdmInBatches(taskId: string, odmUuid: string, imagePaths: string[]) {
+        const MAX_FILES_PER_BATCH = 15;
+        const MAX_BYTES_PER_BATCH = 80 * 1024 * 1024;
+        const batches: string[][] = [];
+        let currentBatch: string[] = [];
+        let currentBytes = 0;
+
+        for (const imgPath of imagePaths) {
+            let size = 0;
+            try {
+                size = fs.statSync(imgPath).size;
+            } catch {}
+            if (
+                currentBatch.length > 0 &&
+                (currentBatch.length >= MAX_FILES_PER_BATCH || currentBytes + size > MAX_BYTES_PER_BATCH)
+            ) {
+                batches.push(currentBatch);
+                currentBatch = [];
+                currentBytes = 0;
+            }
+            currentBatch.push(imgPath);
+            currentBytes += size;
+        }
+        if (currentBatch.length > 0) {
+            batches.push(currentBatch);
+        }
+
+        let uploadedCount = 0;
+        const totalCount = imagePaths.length;
+
+        for (let bIdx = 0; bIdx < batches.length; bIdx++) {
+            const batch = batches[bIdx];
+            let lastErr: any = null;
+            let sent = false;
+
+            for (let attempt = 1; attempt <= 3; attempt++) {
+                try {
+                    const uploadForm = new FormData();
+                    for (const imgPath of batch) {
+                        const buffer = fs.readFileSync(imgPath);
+                        const filename = path.basename(imgPath);
+                        uploadForm.append('images', new Blob([buffer]), filename);
+                    }
+                    const uploadRes = await fetch(`${this.odmUrl}/task/new/upload/${odmUuid}`, {
+                        method: 'POST',
+                        body: uploadForm,
+                        signal: AbortSignal.timeout(5 * 60 * 1000),
+                    });
+                    const uploadJson: any = await uploadRes.json().catch(() => ({}));
+                    if (!uploadRes.ok || uploadJson.error) {
+                        throw new Error(uploadJson.error || uploadRes.statusText || `HTTP ${uploadRes.status}`);
+                    }
+                    sent = true;
+                    break;
+                } catch (err: any) {
+                    lastErr = err;
+                    this.logger.warn(
+                        `[${taskId}] 第 ${bIdx + 1}/${batches.length} 批相片推送 NodeODM 异常 (第 ${attempt}/3 次): ${err?.message || err}`,
+                    );
+                    if (attempt < 3) {
+                        await new Promise((r) => setTimeout(r, attempt * 1500));
+                    }
+                }
+            }
+
+            if (!sent) {
+                throw new Error(`分批上传图片到引擎失败: ${lastErr?.message || lastErr}`);
+            }
+
+            uploadedCount += batch.length;
+            const pct = 11 + Math.round((uploadedCount / Math.max(totalCount, 1)) * 8);
+            await this.updateTaskStatus(
+                taskId,
+                ReconstructionStatus.UPLOADING,
+                Math.min(pct, 19),
+                `正在分批推送相片至引擎 (${uploadedCount}/${totalCount})...`,
+            );
+        }
+
+        this.logger.log(`✔ [${taskId}] 全部 ${totalCount} 张相片已分 ${batches.length} 批推送完毕`);
+    }
+
+    /**
+     * 核心三维重建流水线（支持 CPU / GPU 全自动兼容 + 全程流式低内存处理）
+     */
+    private async executeReconstructionPipeline(
+        taskId: string,
+        pipelineOptions: { skipExtract?: boolean } = {},
+    ) {
         const task = await this.taskRepo.findOne({ where: { id: taskId } });
         if (!task) return;
 
         try {
-            // [步骤 1]: 解压照片压缩包
-            await this.updateTaskStatus(taskId, ReconstructionStatus.EXTRACTING, 5, '正在解压照片压缩包...');
-            const zip = new AdmZip(task.zipPath);
-            zip.extractAllTo(task.imagesDir, true);
+            // [步骤 1]: 解压照片压缩包（文件夹直传时跳过此步）
+            if (!pipelineOptions.skipExtract) {
+                await this.updateTaskStatus(taskId, ReconstructionStatus.EXTRACTING, 5, '正在流式解压照片压缩包...');
+                let lastReportedAt = 0;
+                await extractZipStreaming(task.zipPath!, task.imagesDir!, (extractedCount, totalEntries) => {
+                    const now = Date.now();
+                    if (now - lastReportedAt < 1200) return;
+                    lastReportedAt = now;
+                    const estPct = totalEntries > 0 ? 5 + Math.min(4, Math.floor((extractedCount / totalEntries) * 4)) : 6;
+                    void this.updateTaskStatus(
+                        taskId,
+                        ReconstructionStatus.EXTRACTING,
+                        estPct,
+                        `正在流式解压相片 (已提取 ${extractedCount} 张)...`,
+                    );
+                });
+            }
 
-            // 递归搜索解压目录中的所有 jpg/jpeg 照片（兼容用户压缩了整层文件夹的情况）
-            const imagePaths = this.findImagesRecursively(task.imagesDir);
+            // 递归搜索目录中的所有 jpg/jpeg 照片（兼容子目录，自动忽略 __MACOSX）
+            const imagePaths = this.findImagesRecursively(task.imagesDir!);
             if (imagePaths.length === 0) {
-                throw new Error('ZIP 压缩包中未检测到有效的 JPG/JPEG 格式无人机航拍相片！');
+                throw new Error('未检测到有效的 JPG/JPEG 格式无人机航拍相片！');
             }
 
             task.photoCount = imagePaths.length;
             await this.taskRepo.save(task);
-            this.logger.log(`✔ [${taskId}] 成功提取 ${imagePaths.length} 张相片`);
+            this.logger.log(`✔ [${taskId}] 就绪 ${imagePaths.length} 张相片`);
 
             // [步骤 2]: 组装默认稳妥基线 + 用户自定义 ODM 参数（去重合并，用户显式配置优先）
             const quality = task.options?.quality || 'low';
@@ -274,24 +871,14 @@ export class ReconstructionService implements OnModuleInit {
             await this.taskRepo.save(task);
             this.logger.log(`✔ [${taskId}] 引擎任务注册成功，ODM UUID: ${odmUuid}`);
 
-            // [步骤 4]: 上传图片到 NodeODM (/task/new/upload/{uuid})
-            await this.updateTaskStatus(taskId, ReconstructionStatus.UPLOADING, 15, `正在上传 ${imagePaths.length} 张图片到引擎...`);
-            const uploadForm = new FormData();
-            for (const imgPath of imagePaths) {
-                const buffer = fs.readFileSync(imgPath);
-                const filename = path.basename(imgPath);
-                uploadForm.append('images', new Blob([buffer]), filename);
-            }
-
-            const uploadRes = await fetch(`${this.odmUrl}/task/new/upload/${odmUuid}`, {
-                method: 'POST',
-                body: uploadForm,
-            });
-            const uploadJson: any = await uploadRes.json().catch(() => ({}));
-            if (!uploadRes.ok || uploadJson.error) {
-                throw new Error(`图片上传到引擎失败: ${uploadJson.error || uploadRes.statusText}`);
-            }
-            this.logger.log(`✔ [${taskId}] 图片批量上传完毕`);
+            // [步骤 4]: 分批将图片上传到 NodeODM (/task/new/upload/{uuid})
+            await this.updateTaskStatus(
+                taskId,
+                ReconstructionStatus.UPLOADING,
+                11,
+                `准备分批推送 ${imagePaths.length} 张相片到引擎...`,
+            );
+            await this.uploadImagesToNodeOdmInBatches(taskId, odmUuid, imagePaths);
 
             // [步骤 5]: 正式提交并启动建模计算 (/task/new/commit/{uuid})
             await this.updateTaskStatus(taskId, ReconstructionStatus.PROCESSING, 20, '正在启动三维重建引擎...');
@@ -385,7 +972,6 @@ export class ReconstructionService implements OnModuleInit {
                     this.activePollers.delete(taskId);
 
                     const processingTimeSec = info.processingTime ? Math.round(info.processingTime / 1000) : null;
-                    const tilesetUrl = `/api/models/${odmUuid}/3d_tiles/model/tileset.json`;
 
                     // 清理本地临时解压的照片文件夹（保留 package.zip 原始包）
                     const taskDir = path.resolve(process.cwd(), 'uploads/reconstruction', taskId);
@@ -395,25 +981,53 @@ export class ReconstructionService implements OnModuleInit {
                         this.logger.log(`🧹 [${taskId}] 已清理本地临时解压相片目录`);
                     }
 
-                    // 成果先归档出引擎缓存目录，再对外声明成功（NodeODM 会清理自己的缓存）
+                    // 成果先归档出引擎缓存目录（若为 split 分块任务则顺便合成根级 3D Tiles），再探测真实产物 URL
                     this.archiveTaskArtifacts(odmUuid);
+
+                    const completedInfo = this.inspectTaskArtifacts(odmUuid);
+                    const tilesetUrl = completedInfo?.urls?.modelTiles || completedInfo?.urls?.pointcloudTiles || null;
+
+                    // 归档确认后主动从 NodeODM 引擎移除任务：避免 tasks.json 与 odm_cache 无限累积，
+                    // 也避免引擎重启时对残留任务目录做孤儿清理导致异常
+                    if (completedInfo) {
+                        try {
+                            const removeRes = await fetch(`${this.odmUrl}/task/${odmUuid}/remove`, {
+                                method: 'POST',
+                            });
+                            if (removeRes.ok) {
+                                this.logger.log(`🧹 [${taskId}] 已归档并移除引擎任务 ${odmUuid}`);
+                            } else {
+                                this.logger.warn(
+                                    `归档后移除引擎任务失败 (HTTP ${removeRes.status}): ${odmUuid}`,
+                                );
+                            }
+                        } catch (err: any) {
+                            this.logger.warn(`归档后移除引擎任务异常: ${err?.message || err}`);
+                        }
+                    }
 
                     await this.taskRepo.update(taskId, {
                         status: ReconstructionStatus.SUCCESS,
                         progress: 100,
                         stage: '三维重建全部完成',
                         processingTime: processingTimeSec,
-                        tilesetUrl: tilesetUrl,
+                        tilesetUrl: tilesetUrl as any,
                     });
-                    this.logger.log(`🎉 [${taskId}] 三维重建成功！耗时: ${processingTimeSec} 秒，模型: ${tilesetUrl}`);
+                    this.logger.log(
+                        `🎉 [${taskId}] 三维重建成功！耗时: ${processingTimeSec} 秒，三维入口: ${tilesetUrl || '无（仅二维/报告产物）'}`,
+                    );
 
                     const completedTask = await this.taskRepo.findOne({ where: { id: taskId } });
-                    const completedInfo = this.inspectTaskArtifacts(odmUuid);
                     const willSliceTerrain = Boolean(completedInfo && (completedInfo.hasDtm || completedInfo.hasDsm));
                     this.notifyTaskEvent(
                         'task_completed',
                         completedTask
-                            ? { ...completedTask, artifacts: completedInfo?.urls || null, terrainSlicing: willSliceTerrain }
+                            ? {
+                                  ...completedTask,
+                                  tilesetUrl,
+                                  artifacts: completedInfo?.urls || null,
+                                  terrainSlicing: willSliceTerrain,
+                              }
                             : {
                                   id: taskId,
                                   status: ReconstructionStatus.SUCCESS,
@@ -463,17 +1077,35 @@ export class ReconstructionService implements OnModuleInit {
                     return;
                 }
 
-                // 正常运行中，更新实时进度
+                // 正常运行中，更新实时进度；split 分块任务额外推断子块进度
+                let finalProgress = Math.min(progress, 99);
+                let finalStage = stageText;
+                const splitInfo = this.inspectSplitProgress(odmUuid);
+                if (splitInfo) {
+                    const { done, total, active } = splitInfo;
+                    finalStage = `分块重建 (${done}/${total})${active ? `：${active}` : ''}`;
+                    if (done > 0 && total > done && info.processingTime > 0) {
+                        const avgBlockMs = info.processingTime / done;
+                        const remainMin = Math.max(1, Math.round((avgBlockMs * (total - done)) / 60000));
+                        finalStage += ` · 预计剩余约 ${remainMin} 分钟`;
+                    }
+                    // 子块串行阶段平滑映射到 40% ~ 85%，避免长期定死在 39.15%
+                    finalProgress = Math.max(
+                        finalProgress,
+                        Math.min(85, 40 + Math.round((done / total) * 45)),
+                    );
+                }
+
                 await this.taskRepo.update(taskId, {
                     status: ReconstructionStatus.PROCESSING,
-                    progress: Math.min(progress, 99),
-                    stage: stageText,
+                    progress: finalProgress,
+                    stage: finalStage,
                 });
                 this.notifyTaskEvent('task_updated', {
                     id: taskId,
                     status: ReconstructionStatus.PROCESSING,
-                    progress: Math.min(progress, 99),
-                    stage: stageText,
+                    progress: finalProgress,
+                    stage: finalStage,
                 });
             } catch (pollErr: any) {
                 consecutiveNetworkErrors += 1;
@@ -490,6 +1122,110 @@ export class ReconstructionService implements OnModuleInit {
     }
 
     /**
+     * 检查目标归档目录是否已经包含引擎缓存中的所有主成果（避免无模型任务/分块任务反复重拷贝）
+     */
+    private isArchiveComplete(srcDir: string, finalDest: string): boolean {
+        if (!fs.existsSync(finalDest)) return false;
+
+        const hasRootModel = fs.existsSync(path.join(srcDir, '3d_tiles', 'model', 'tileset.json'));
+        const hasSubmodels = findSubmodelModelDirs(path.join(srcDir, 'submodels')).length > 0;
+        const expectedRelPaths: string[] = [];
+
+        if (hasRootModel || hasSubmodels) {
+            expectedRelPaths.push(path.join('3d_tiles', 'model', 'tileset.json'));
+        }
+        if (fs.existsSync(path.join(srcDir, '3d_tiles', 'pointcloud', 'tileset.json'))) {
+            expectedRelPaths.push(path.join('3d_tiles', 'pointcloud', 'tileset.json'));
+        }
+        if (fs.existsSync(path.join(srcDir, 'odm_orthophoto', 'odm_orthophoto.tif'))) {
+            expectedRelPaths.push(path.join('odm_orthophoto', 'odm_orthophoto.tif'));
+        }
+        if (fs.existsSync(path.join(srcDir, 'odm_dem', 'dsm.tif'))) {
+            expectedRelPaths.push(path.join('odm_dem', 'dsm.tif'));
+        }
+        if (fs.existsSync(path.join(srcDir, 'odm_dem', 'dtm.tif'))) {
+            expectedRelPaths.push(path.join('odm_dem', 'dtm.tif'));
+        }
+
+        if (expectedRelPaths.length > 0) {
+            return expectedRelPaths.every((rel) => fs.existsSync(path.join(finalDest, rel)));
+        }
+
+        return fs.existsSync(path.join(finalDest, 'task_output.txt')) || fs.existsSync(path.join(finalDest, 'options.json'));
+    }
+
+    /**
+     * 扫描并修复存量分块归档（已拷贝 submodel_xxxx 到 3d_tiles/model 但缺失根 tileset.json 的情形）
+     */
+    private repairExistingSplitArchives() {
+        if (!fs.existsSync(this.modelsDir)) return;
+        try {
+            const entries = fs.readdirSync(this.modelsDir, { withFileTypes: true });
+            for (const entry of entries) {
+                if (!entry.isDirectory() || entry.name.startsWith('.tmp-')) continue;
+                const modelDir = path.join(this.modelsDir, entry.name, '3d_tiles', 'model');
+                const repaired = repairArchivedSplitModelTilesetIfNeeded(modelDir);
+                if (repaired) {
+                    this.logger.log(
+                        `🧩 [${entry.name}] 已自动合成分块 3D Tiles 根索引 (${repaired.submodelCount} 块, ${repaired.childCount} 根节点)`,
+                    );
+                }
+            }
+        } catch (err: any) {
+            this.logger.warn(`扫描修复分块归档异常: ${err?.message || err}`);
+        }
+    }
+
+    /**
+     * 仅通过文件系统推断 split 分块任务的子块进度（不调用 docker，避免耦合与额外开销）。
+     * 完工判据不绑定点云/`pc-ept`：开启了 3d-tiles 时以 submodel_xxxx/3d_tiles/model/tileset.json 为准，
+     * 未开启时回退到纹理模型或正射产物；非 split 任务返回 null，保持原逻辑零影响。
+     */
+    private inspectSplitProgress(
+        odmUuid: string,
+    ): { total: number; done: number; active: string | null } | null {
+        const submodelsRoot = path.join(this.odmDataDir, odmUuid, 'submodels');
+        let entries: fs.Dirent[];
+        try {
+            if (!fs.existsSync(submodelsRoot)) return null;
+            entries = fs
+                .readdirSync(submodelsRoot, { withFileTypes: true })
+                .filter((e) => e.isDirectory() && /^submodel_\d+$/i.test(e.name))
+                .sort((a, b) => a.name.localeCompare(b.name));
+        } catch {
+            return null;
+        }
+        if (entries.length <= 1) return null;
+
+        let done = 0;
+        let active: string | null = null;
+        let activeMtime = 0;
+
+        for (const entry of entries) {
+            const dir = path.join(submodelsRoot, entry.name);
+            const finished =
+                fs.existsSync(path.join(dir, '3d_tiles', 'model', 'tileset.json')) ||
+                fs.existsSync(path.join(dir, 'odm_texturing_25d', 'odm_textured_model_geo.glb')) ||
+                fs.existsSync(path.join(dir, 'odm_orthophoto', 'odm_orthophoto.tif'));
+            if (finished) {
+                done++;
+                continue;
+            }
+            try {
+                const mtime = fs.statSync(dir).mtimeMs;
+                if (mtime > activeMtime) {
+                    activeMtime = mtime;
+                    active = entry.name;
+                }
+            } catch {
+                // 忽略单个目录 stat 失败，不影响整体进度推断
+            }
+        }
+
+        return { total: entries.length, done, active };
+    }
+
+    /**
      * 将 NodeODM 缓存中的精炼成果归档到引擎清理不到的对外目录
      * （NodeODM 会按 48h 规则/孤儿目录清理 odm_cache，成果必须提前搬离）
      */
@@ -501,9 +1237,11 @@ export class ReconstructionService implements OnModuleInit {
         }
 
         const finalDest = path.join(this.modelsDir, odmUuid);
-        const tilesetEntry = path.join(finalDest, '3d_tiles', 'model', 'tileset.json');
-        if (fs.existsSync(tilesetEntry)) {
-            this.logger.log(`📦 [${odmUuid}] 成果已归档，跳过重复拷贝`);
+        const rescuedModelDir = path.join(finalDest, '3d_tiles', 'model');
+        repairArchivedSplitModelTilesetIfNeeded(rescuedModelDir);
+
+        if (this.isArchiveComplete(srcDir, finalDest)) {
+            this.logger.log(`📦 [${odmUuid}] 成果已完整归档，跳过重复拷贝`);
             return;
         }
 
@@ -530,6 +1268,21 @@ export class ReconstructionService implements OnModuleInit {
                 fs.copyFileSync(glbSrc, path.join(tmpDest, ARCHIVE_GLB));
             }
             this.copyReportCharts(srcDir, tmpDest);
+
+            // 若为 split-merge 任务，根目录没有 3d_tiles/model，需要从 submodels/*/3d_tiles/model 归档并合成根 tileset.json
+            const mergedModelInfo = archiveAndMergeSubmodelModels(srcDir, path.join(tmpDest, '3d_tiles', 'model'));
+            if (mergedModelInfo) {
+                this.logger.log(
+                    `🧩 [${odmUuid}] 分块任务已归档并合成 3D Tiles 根索引 (${mergedModelInfo.submodelCount} 个子块, ${mergedModelInfo.childCount} 个根节点)`,
+                );
+            }
+
+            // 保留旧归档中可能已切好的本地真地形目录，避免重归档覆盖
+            const prevTerrainDir = path.join(finalDest, 'terrain_tiles');
+            const tmpTerrainDir = path.join(tmpDest, 'terrain_tiles');
+            if (fs.existsSync(prevTerrainDir) && !fs.existsSync(tmpTerrainDir)) {
+                fs.cpSync(prevTerrainDir, tmpTerrainDir, { recursive: true, force: true });
+            }
 
             if (fs.existsSync(finalDest)) {
                 fs.rmSync(finalDest, { recursive: true, force: true });
@@ -602,7 +1355,7 @@ export class ReconstructionService implements OnModuleInit {
             const fullPath = path.join(dir, entry.name);
             if (entry.isDirectory()) {
                 results.push(...this.findImagesRecursively(fullPath));
-            } else if (/\.(jpe?g)$/i.test(entry.name)) {
+            } else if (isAllowedAerialImage(entry.name)) {
                 results.push(fullPath);
             }
         }
@@ -663,6 +1416,8 @@ export class ReconstructionService implements OnModuleInit {
         const hasReportPdf = Boolean(resolveTaskFile('odm_report', 'report.pdf'));
         const hasPointcloudTiles = Boolean(resolveTaskFile('3d_tiles', 'pointcloud', 'tileset.json'));
         const hasModelTiles = Boolean(resolveTaskFile('3d_tiles', 'model', 'tileset.json'));
+        // KTX2 压缩版优先：纹理显存降约 87%，避免大模型缓存抖动/缺块
+        const hasModelKtx2 = Boolean(resolveTaskFile('3d_tiles', 'model_ktx2', 'tileset.json'));
         const hasGlb = Boolean(resolveTaskFile('odm_texturing', 'odm_textured_model_geo.glb'));
         const hasDsm = Boolean(resolveTaskFile('odm_dem', 'dsm.tif'));
         const hasDtm = Boolean(resolveTaskFile('odm_dem', 'dtm.tif'));
@@ -685,6 +1440,7 @@ export class ReconstructionService implements OnModuleInit {
             hasReportPdf,
             hasPointcloudTiles,
             hasModelTiles,
+            hasModelKtx2,
             hasGlb,
             hasDsm,
             hasDtm,
@@ -704,7 +1460,11 @@ export class ReconstructionService implements OnModuleInit {
                 hasDtm,
                 hasDsm,
                 reportPdf: hasReportPdf ? `${urlPrefix}/odm_report/report.pdf` : null,
-                modelTiles: hasModelTiles ? `${urlPrefix}/3d_tiles/model/tileset.json` : null,
+                modelTiles: hasModelKtx2
+                    ? `${urlPrefix}/3d_tiles/model_ktx2/tileset.json`
+                    : hasModelTiles
+                        ? `${urlPrefix}/3d_tiles/model/tileset.json`
+                        : null,
                 pointcloudTiles: hasPointcloudTiles ? `${urlPrefix}/3d_tiles/pointcloud/tileset.json` : null,
                 glb: hasGlb ? `${urlPrefix}/odm_texturing/odm_textured_model_geo.glb` : null,
                 shotsGeojson: hasShotsGeojson ? `${urlPrefix}/odm_report/shots.geojson` : null,
@@ -735,10 +1495,13 @@ export class ReconstructionService implements OnModuleInit {
                 return task;
             }
             const info = this.inspectTaskArtifacts(task.odmUuid);
+            const resolvedTilesetUrl = info ? info.urls.modelTiles || info.urls.pointcloudTiles : task.tilesetUrl;
             return {
                 ...task,
+                tilesetUrl: resolvedTilesetUrl,
                 artifacts: info?.urls || null,
                 terrainSlicing: this.activeTerrainJobs.has(task.odmUuid),
+                terrainError: this.terrainErrors.get(task.odmUuid) || null,
             };
         });
         return { list, total, page, pageSize };
@@ -798,6 +1561,7 @@ export class ReconstructionService implements OnModuleInit {
         const {
             hasPointcloudTiles,
             hasModelTiles,
+            hasModelKtx2,
             hasGlb,
             hasDsm,
             hasDtm,
@@ -878,27 +1642,29 @@ export class ReconstructionService implements OnModuleInit {
     }
 
     /**
-     * 触发后台离线地形切片（ctb-tile Quantized-Mesh），支持并发去重、进度事件广播与最大层级参数
+     * 触发后台离线地形切片（ctb-tile Quantized-Mesh），支持并发去重、预检与失败原因回传
      */
     async triggerTerrainTilesBackground(
         taskId: string,
         odmUuid: string,
         force = false,
         maxZoom?: number,
-    ) {
+    ): Promise<{ result: any; error: string | null }> {
         if (this.activeTerrainJobs.has(odmUuid)) {
-            return this.activeTerrainJobs.get(odmUuid);
+            return this.activeTerrainJobs.get(odmUuid)!;
         }
 
         const archiveDir = path.join(this.modelsDir, odmUuid);
         const cacheDir = path.join(this.odmDataDir, odmUuid);
         const targetBase = fs.existsSync(path.join(archiveDir, 'odm_dem')) ? archiveDir : cacheDir;
 
-        const job = (async () => {
+        const job = (async (): Promise<{ result: any; error: string | null }> => {
+            this.terrainErrors.delete(odmUuid);
             this.notifyTaskEvent('task_updated', {
                 id: taskId,
                 odmUuid,
                 terrainSlicing: true,
+                terrainError: null,
             });
             try {
                 const res = await generateTerrainTilesForTask(targetBase, {
@@ -910,14 +1676,18 @@ export class ReconstructionService implements OnModuleInit {
                             id: taskId,
                             odmUuid,
                             terrainSlicing: true,
+                            terrainError: null,
                             artifacts: partial?.urls || null,
                         });
                     },
                 });
-                return res;
+                this.terrainErrors.delete(odmUuid);
+                return { result: res, error: null };
             } catch (err: any) {
-                this.logger.warn(`⚠️ [${odmUuid}] 自动 Quantized-Mesh 地形切片失败（不影响三维成果浏览）: ${err?.message || err}`);
-                return null;
+                const reason = err?.message || classifyDockerTerrainError(err).reason;
+                this.terrainErrors.set(odmUuid, reason);
+                this.logger.warn(`⚠️ [${odmUuid}] 自动 Quantized-Mesh 地形切片失败（不影响三维成果浏览）: ${reason}`);
+                return { result: null, error: reason };
             } finally {
                 this.activeTerrainJobs.delete(odmUuid);
                 const updated = this.inspectTaskArtifacts(odmUuid);
@@ -925,6 +1695,7 @@ export class ReconstructionService implements OnModuleInit {
                     id: taskId,
                     odmUuid,
                     terrainSlicing: false,
+                    terrainError: this.terrainErrors.get(odmUuid) || null,
                     artifacts: updated?.urls || null,
                 });
             }
@@ -947,12 +1718,13 @@ export class ReconstructionService implements OnModuleInit {
             throw new BadRequestException('该任务未包含 odm_dem 高程数据（dtm.tif / dsm.tif），无法切地形瓦片');
         }
         const targetMaxZoom = Number.isFinite(maxZoom) ? maxZoom : task.options?.terrainMaxZoom;
-        const res = await this.triggerTerrainTilesBackground(task.id, task.odmUuid, force, targetMaxZoom);
+        const jobOutcome = await this.triggerTerrainTilesBackground(task.id, task.odmUuid, force, targetMaxZoom);
         const updated = this.inspectTaskArtifacts(task.odmUuid);
         return {
-            success: Boolean(res),
+            success: Boolean(jobOutcome?.result),
+            reason: jobOutcome?.error || null,
             artifacts: updated?.urls || null,
-            meta: res,
+            meta: jobOutcome?.result || null,
         };
     }
 
@@ -995,6 +1767,7 @@ export class ReconstructionService implements OnModuleInit {
     async cancelTask(id: string) {
         const task = await this.findOne(id);
         if (task.odmUuid) {
+            this.terrainErrors.delete(task.odmUuid);
             try {
                 const cancelBody = new URLSearchParams({ uuid: task.odmUuid });
                 await fetch(`${this.odmUrl}/task/cancel`, {
@@ -1034,6 +1807,7 @@ export class ReconstructionService implements OnModuleInit {
 
         // 1. 彻底清理 NodeODM 引擎侧任务与 odm_data 物理缓存
         if (task.odmUuid) {
+            this.terrainErrors.delete(task.odmUuid);
             try {
                 const removeBody = new URLSearchParams({ uuid: task.odmUuid });
                 await fetch(`${this.odmUrl}/task/remove`, {

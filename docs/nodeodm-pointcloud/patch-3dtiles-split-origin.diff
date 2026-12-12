@@ -1,0 +1,101 @@
+# Patch for OpenDroneMap/ODM: fix split-mode 3D Tiles submodel origin
+#
+# Problem:
+#   In split mode each submodel is reconstructed in its own local coordinates
+#   (origin = submodel_xxxx/odm_georeferencing/coords.txt), but build_3dtiles()
+#   feeds Obj2Tiles with opensfm/reference_lla.json written from the PROJECT-level
+#   georef offset. Every submodel's local OBJ is therefore placed at the project
+#   origin and all submodels collapse on top of each other (3D Tiles stacking).
+#
+# Fix:
+#   opendm/ogctiles.py: resolve reference_lla per model from that model's own
+#   coords.txt + proj.txt (pyproj, accurate WGS84 -> ECEF), falling back to the
+#   original reference_lla.json when unavailable. build_textured_model() accepts
+#   a dict in addition to a file path.
+#
+# Zero regression:
+#   Non-split (single model): coords.txt origin == project origin, so the
+#   resolved LLA is the same as reference_lla.json.
+#
+# Root tileset note:
+#   ODM does not merge submodel 3D Tiles (splitmerge merges only point cloud /
+#   orthophoto / DEM). The root 3d_tiles/model/tileset.json is produced by the
+#   my-nest archive merge helper, which wraps each submodel tileset (differing
+#   transforms) and recomputes the union boundingVolume.box with root.refine=ADD
+#   (src/reconstruction/tileset-merge.helper.ts).
+#
+# Verified with task 4d110a82-84df-4fcd-a348-5f4909261154 (974 photos, split 250):
+#   ENU offsets submodel_0000..0003:
+#     (+545.98, +0.09, +892.71)
+#     (-125.28, +0.02, -515.66)
+#     (+148.94, +0.01, +239.28)
+#     (-298.67, +0.01, -212.46)
+#   identical to the manual fix; root boundingVolume half-extents 908 x 1253 m
+#   (span 1816 x 2506 m).
+#
+--- a/opendm/ogctiles.py
++++ b/opendm/ogctiles.py
+@@ -11,6 +11,39 @@
+ import fiona
+ from shapely.geometry import shape
+ 
++def _reference_lla_for_tree(tree):
++    """
++    Derive the reference LLA for the current model from its own
++    odm_georeferencing/coords.txt origin + proj.txt.
++
++    In split mode every submodel is reconstructed in local coordinates
++    (its own coords.txt origin), but opensfm/reference_lla.json is written
++    from the project-level georef offset. Using the project-level LLA for
++    Obj2Tiles makes all submodels collapse onto the project origin.
++    """
++    fallback = os.path.join(tree.opensfm, "reference_lla.json")
++    coords_file = os.path.join(tree.odm_georeferencing, "coords.txt")
++    proj_file = os.path.join(tree.odm_georeferencing, "proj.txt")
++    if not (os.path.isfile(coords_file) and os.path.isfile(proj_file)):
++        return fallback
++    try:
++        with open(coords_file) as f:
++            lines = [ln.strip() for ln in f.read().splitlines() if ln.strip()]
++        east, north = [float(v) for v in lines[1].split()[:2]]
++
++        with open(proj_file) as f:
++            proj4 = f.read().strip()
++
++        from opendm import location
++        from pyproj import CRS
++        lon, lat = location.transform2(CRS.from_proj4(proj4), CRS.from_epsg(4326), east, north)
++        log.ODM_INFO("Per-model reference_lla from coords.txt: %.10f, %.10f" % (lat, lon))
++        return {"latitude": lat, "longitude": lon, "altitude": 0.0}
++    except Exception as e:
++        log.ODM_WARNING("Cannot derive per-model reference_lla (%s); falling back to %s" % (e, fallback))
++        return fallback
++
++
+ def build_textured_model(input_obj, output_path, reference_lla = None, model_bounds_file=None, rerun=False):
+     if not os.path.isfile(input_obj):
+         log.ODM_WARNING("No input OBJ file to process")
+@@ -23,8 +56,12 @@
+     log.ODM_INFO("Generating OGC 3D Tiles textured model")
+     lat = lon = alt = 0
+     
+-    # Read reference_lla.json (if provided)
+-    if reference_lla is not None and os.path.isfile(reference_lla):
++    # Read reference_lla.json (if provided, or a dict derived per model)
++    if isinstance(reference_lla, dict):
++        lat = reference_lla.get('latitude', 0)
++        lon = reference_lla.get('longitude', 0)
++        alt = reference_lla.get('altitude', 0)
++    elif reference_lla is not None and os.path.isfile(reference_lla):
+         try:
+             with open(reference_lla) as f:
+                 reference_lla = json.loads(f.read())
+@@ -116,7 +153,7 @@
+     # Model 
+ 
+     if not os.path.isdir(model_output_path) or rerun:
+-        reference_lla = os.path.join(tree.opensfm, "reference_lla.json")
++        reference_lla = _reference_lla_for_tree(tree)
+         model_bounds_file = os.path.join(tree.odm_georeferencing, 'odm_georeferenced_model.bounds.gpkg')
+ 
+         input_obj = os.path.join(tree.odm_texturing, tree.odm_textured_model_obj)

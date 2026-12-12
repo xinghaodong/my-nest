@@ -140,7 +140,14 @@ async function bootstrap() {
     const host = configService.get<string>('HOST', '0.0.0.0');
 
     // await app.listen(process.env.PORT ?? 3000, '0.0.0.0');
-    await app.listen(port, host);
+    const httpServer = await app.listen(port, host);
+    // 放宽 HTTP 服务器请求超时至 30 分钟，防止大数据集分片或目录上传被 Node 默认 5 分钟超时强断
+    if (httpServer && typeof httpServer.requestTimeout === 'number') {
+        httpServer.requestTimeout = 30 * 60 * 1000;
+    }
+    if (httpServer && typeof httpServer.headersTimeout === 'number') {
+        httpServer.headersTimeout = 60 * 1000;
+    }
     console.log(`🚀 [NestJS] 服务已成功启动: http://${host === '0.0.0.0' ? 'localhost' : host}:${port}/api`);
     console.log('NODE_ENV =', process.env.NODE_ENV);
     console.log('DB_PASSWORD =', process.env.DB_PASSWORD);
