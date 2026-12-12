@@ -321,3 +321,73 @@ ktx2Status?: 'processing' | 'done' | 'failed' | null;
 - [ ] `uploads/models/<uuid>/3d_tiles/model_ktx2/tileset.json` 存在（手动/自动压缩后）
 - [ ] 抽样 glb 的 `extensionsUsed` 含 `KHR_texture_basisu` + `EXT_meshopt_compression`
 - [ ] 引擎 `/task/list` 与 `odm_cache` 目录一致（无幽灵任务）
+
+---
+
+## 9. 前端加载性能分析（3D Tiles 首屏慢）
+
+### 9.1 实测数据（463 张 / 2 子块 / KTX2 版）
+
+| 指标 | 数值 |
+|---|---|
+| glb 总数 | 330 |
+| 总大小 | 459.5 MB |
+| 平均单块 | 1.43 MB |
+| P90 / 最大 | 2.4 MB / 3.58 MB |
+| 单块结构 | **10 张 KTX2 纹理** + 2.1MB meshopt buffer |
+| 本地 6 并发 | 16.8 MB/s（单连接 9.3 MB/s） |
+| 响应头 | `Cache-Control: public, max-age=0`（**无缓存**） |
+| 压缩 | 无 gzip |
+
+### 9.2 为什么「一块块」地出现
+
+Cesium 按视锥逐块调度，**每块必须下载完 + 解码完才能显示**。330 块 × 1.4MB = 460MB 传输 + 3300 次 KTX2 解码（每块 10 张），所以视觉上是逐块出现。
+
+慢的三个放大器：
+
+1. **单块 10 张 4K 纹理**（ODM 每个 submodel 15 张材质，切到每瓦片约 10 张）；
+2. **`max-age=0` 无缓存**，每次刷新重下 460MB；
+3. **HTTP/1.1 6 连接**（Express 默认），队列积压，16.8MB/s 上限。
+
+> 注意：KTX2 解决的是**显存/闪烁**，不是首屏速度。KTX2 的 glb 与 b3dm 体积接近（纹理只是换编码），「一块块加载」依然存在。
+
+### 9.3 当前参数（463 张任务实测）
+
+| 参数 | 当前值 | 说明 |
+|---|---|---|
+| `texturing-single-material` | **未设置（false）** | 每块 **15 张独立纹理** |
+| `max_texture_size` | **8192**（`stages/mvstex.py` 写死） | 单图集最大 8192² |
+| `texture-format` | 未设置（PNG） | 无损 |
+| `feature-quality` | low | — |
+| `pc-quality` | lowest | — |
+| `mesh-octree-depth` | 8 | — |
+
+### 9.4 优化方案对比
+
+| 方案 | 瓦片纹理数 | 单块大小 | 总大小 | 画质 | 结论 |
+|---|---|---|---|---|---|
+| 现状（多材质 8192） | ~10 张 | 1.4MB | 460MB | 基准 | — |
+| **方案 A（推荐）** | **1 张** | **~300KB** | **~100MB** | 轻微下降（UV 打包效率降低，8192 下 ~12cm/px ≈ 照片 GSD，肉眼基本无感） | **快 5 倍且质量可接受** |
+| 方案 B（仅预览） | 1 张 | ~20KB | ~7MB | 明显变糊（2048 下 ~49cm/px） | 只适合快速预览 |
+
+### 9.5 方案 A 落地
+
+创建任务时传：
+
+```json
+{ "name": "texturing-single-material", "value": true }
+```
+
+**`max_texture_size` 保持 8192 不动**（它是 ODM 内部写死值，改小会明显降质）。
+
+预期：单块 1.4MB → 300KB，330 块总 460MB → ~100MB，首屏从 ~30 秒降到 6~8 秒。
+
+### 9.6 附带优化（不重跑）
+
+| 优先级 | 改动 | 效果 |
+|---|---|---|
+| 🥇 | 静态资源强缓存 `Cache-Control: public, max-age=31536000, immutable` | 二次打开秒开 |
+| 🥈 | gzip 压缩（`compression` 中间件） | 传输 -20~30% |
+| 🥉 | nginx 静态服务 + HTTP/2 | 吞吐 2~3× |
+
+> 强缓存改动位置：`src/main.ts` 的静态 `setHeaders`（当前 `max-age=0`）。瓦片内容不可变，可安全用 immutable 长缓存。
