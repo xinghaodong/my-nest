@@ -1,0 +1,11 @@
+.git
+.github
+node_modules
+dist
+uploads
+.env
+.env.*
+*.sql
+*.log
+deploy
+docs
