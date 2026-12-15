@@ -124,5 +124,5 @@ echo "--- frontend: $(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1/)"
 echo "--- api via nginx: $(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1/api/ || echo unreachable)"
 free -h
 echo
-echo "DONE. Open http://104.168.92.148/ and log in with your existing account."
+echo "DONE. Open ${PUBLIC_URL:-https://app.myxhd.cc.cd/} and log in with your existing account."
 echo "From now on: push code -> GitHub builds image -> server auto-updates."
