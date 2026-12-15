@@ -8,9 +8,11 @@ RUN apt-get update \
 COPY package.json package-lock.json ./
 RUN npm ci --legacy-peer-deps --no-audit
 COPY . .
-RUN npm run build && npm prune --omit=dev --no-audit
+# Do NOT prune dev deps: runtime code imports packages that only exist
+# as dev transitive deps (e.g. node-abort-controller via fork-ts-checker).
+RUN npm run build
 
-# Runtime stage: compiled code + production deps only.
+# Runtime stage: compiled code + full node_modules (see prune note above).
 # Secrets are NOT baked in; they come from the server-side .env via compose.
 FROM node:22-bookworm-slim AS runtime
 ENV NODE_ENV=production \
