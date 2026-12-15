@@ -224,6 +224,9 @@ export function mergeSubmodelTilesets(
 
     const firstTransform = parsedList[0].transform;
     const allSameTransform = parsedList.every((item) => matricesApproxEqual(item.transform, firstTransform));
+    const hasAnyRootContent = parsedList.some(
+        (p) => Boolean(p.root?.content?.uri) || (Array.isArray(p.root?.contents) && p.root.contents.length > 0),
+    );
 
     const maxTopGeometricError = Math.max(
         100,
@@ -237,7 +240,7 @@ export function mergeSubmodelTilesets(
     let mergedRoot: Record<string, any>;
     let totalChildren = 0;
 
-    if (allSameTransform) {
+    if (allSameTransform && !hasAnyRootContent) {
         const mergedChildren: any[] = [];
         for (const item of parsedList) {
             const subChildren = Array.isArray(item.root.children) ? item.root.children : [];
@@ -252,7 +255,6 @@ export function mergeSubmodelTilesets(
             ...(boundingVolume ? { boundingVolume } : {}),
             geometricError: maxRootGeometricError,
             refine: 'ADD',
-            content: null,
             children: mergedChildren,
         };
     } else {
@@ -266,7 +268,6 @@ export function mergeSubmodelTilesets(
             ...(boundingVolume ? { boundingVolume } : {}),
             geometricError: maxRootGeometricError,
             refine: 'ADD',
-            content: null,
             children: wrappedSubRoots,
         };
     }
@@ -292,7 +293,10 @@ export function mergeSubmodelTilesets(
  * 归档时处理 split-merge 任务：若根目录无 3d_tiles/model/tileset.json，
  * 但 submodels/submodel_xxxx/3d_tiles/model 存在，则拷贝子块瓦片目录并生成合成根 tileset.json。
  */
-export function archiveAndMergeSubmodelModels(srcDir: string, destModelDir: string): MergeTilesetResult | null {
+export async function archiveAndMergeSubmodelModels(
+    srcDir: string,
+    destModelDir: string,
+): Promise<MergeTilesetResult | null> {
     const rootModelTileset = path.join(srcDir, '3d_tiles', 'model', 'tileset.json');
     if (fs.existsSync(rootModelTileset)) {
         return null;
@@ -304,10 +308,10 @@ export function archiveAndMergeSubmodelModels(srcDir: string, destModelDir: stri
         return null;
     }
 
-    fs.mkdirSync(destModelDir, { recursive: true });
+    await fs.promises.mkdir(destModelDir, { recursive: true });
     for (const src of sources) {
         const targetSubDir = path.join(destModelDir, src.name);
-        fs.cpSync(src.modelDir, targetSubDir, { recursive: true, force: true });
+        await fs.promises.cp(src.modelDir, targetSubDir, { recursive: true, force: true });
     }
 
     return mergeSubmodelTilesets(destModelDir, sources);

@@ -982,17 +982,45 @@ export class ReconstructionService implements OnModuleInit {
                     }
 
                     // 成果先归档出引擎缓存目录（若为 split 分块任务则顺便合成根级 3D Tiles），再探测真实产物 URL
-                    this.archiveTaskArtifacts(odmUuid);
+                    let archivedOk = false;
+                    let archiveErrMsg = '';
+                    try {
+                        archivedOk = await this.archiveTaskArtifacts(odmUuid);
+                    } catch (archiveErr: any) {
+                        archiveErrMsg = archiveErr?.message || String(archiveErr);
+                        this.logger.error(`❌ [${taskId}] 成果归档抛出异常（保留临时目录与引擎缓存）: ${archiveErrMsg}`);
+                    }
+
+                    if (!archivedOk) {
+                        const reason = archiveErrMsg
+                            ? `成果归档失败（临时目录与引擎缓存已保留）: ${archiveErrMsg}`
+                            : '成果归档失败或完整性校验未通过（临时目录与引擎缓存已保留，可排查后重试）';
+                        await this.taskRepo.update(taskId, {
+                            status: ReconstructionStatus.FAILED,
+                            stage: '成果归档失败',
+                            errorMessage: reason,
+                        });
+                        this.notifyTaskEvent('task_failed', {
+                            id: taskId,
+                            status: ReconstructionStatus.FAILED,
+                            stage: '成果归档失败',
+                            errorMessage: reason,
+                        });
+                        return;
+                    }
 
                     const completedInfo = this.inspectTaskArtifacts(odmUuid);
                     const tilesetUrl = completedInfo?.urls?.modelTiles || completedInfo?.urls?.pointcloudTiles || null;
 
                     // 归档确认后主动从 NodeODM 引擎移除任务：避免 tasks.json 与 odm_cache 无限累积，
                     // 也避免引擎重启时对残留任务目录做孤儿清理导致异常
-                    if (completedInfo) {
+                    if (archivedOk && completedInfo) {
                         try {
-                            const removeRes = await fetch(`${this.odmUrl}/task/${odmUuid}/remove`, {
+                            const removeBody = new URLSearchParams({ uuid: odmUuid });
+                            const removeRes = await fetch(`${this.odmUrl}/task/remove`, {
                                 method: 'POST',
+                                headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                                body: removeBody.toString(),
                             });
                             if (removeRes.ok) {
                                 this.logger.log(`🧹 [${taskId}] 已归档并移除引擎任务 ${odmUuid}`);
@@ -1162,7 +1190,7 @@ export class ReconstructionService implements OnModuleInit {
         try {
             const entries = fs.readdirSync(this.modelsDir, { withFileTypes: true });
             for (const entry of entries) {
-                if (!entry.isDirectory() || entry.name.startsWith('.tmp-')) continue;
+                if (!entry.isDirectory() || entry.name.startsWith('.tmp-') || entry.name.startsWith('.bak-')) continue;
                 const modelDir = path.join(this.modelsDir, entry.name, '3d_tiles', 'model');
                 const repaired = repairArchivedSplitModelTilesetIfNeeded(modelDir);
                 if (repaired) {
@@ -1229,11 +1257,11 @@ export class ReconstructionService implements OnModuleInit {
      * 将 NodeODM 缓存中的精炼成果归档到引擎清理不到的对外目录
      * （NodeODM 会按 48h 规则/孤儿目录清理 odm_cache，成果必须提前搬离）
      */
-    private archiveTaskArtifacts(odmUuid: string) {
+    private async archiveTaskArtifacts(odmUuid: string): Promise<boolean> {
         const srcDir = path.join(this.odmDataDir, odmUuid);
         if (!fs.existsSync(srcDir)) {
             this.logger.warn(`⚠️ [${odmUuid}] 引擎缓存目录不存在，跳过成果归档`);
-            return;
+            return false;
         }
 
         const finalDest = path.join(this.modelsDir, odmUuid);
@@ -1242,35 +1270,39 @@ export class ReconstructionService implements OnModuleInit {
 
         if (this.isArchiveComplete(srcDir, finalDest)) {
             this.logger.log(`📦 [${odmUuid}] 成果已完整归档，跳过重复拷贝`);
-            return;
+            return true;
         }
 
-        // 先拷贝到临时目录再原子 rename，避免前端预览到半截瓦片
-        const tmpDest = path.join(this.modelsDir, `.tmp-${odmUuid}-${Date.now()}`);
+        // 先拷贝到临时目录再安全切换（finalDest -> bak -> tmp -> finalDest），失败保留 tmp 与引擎缓存
+        const stamp = Date.now();
+        const tmpDest = path.join(this.modelsDir, `.tmp-${odmUuid}-${stamp}`);
+        const bakDest = path.join(this.modelsDir, `.bak-${odmUuid}-${stamp}`);
+        let movedOldToBak = false;
+
         try {
-            fs.mkdirSync(tmpDest, { recursive: true });
+            await fs.promises.mkdir(tmpDest, { recursive: true });
 
             for (const dir of ARCHIVE_DIRS) {
                 const src = path.join(srcDir, dir);
                 if (fs.existsSync(src)) {
-                    fs.cpSync(src, path.join(tmpDest, dir), { recursive: true, force: true });
+                    await fs.promises.cp(src, path.join(tmpDest, dir), { recursive: true, force: true });
                 }
             }
             for (const file of ARCHIVE_FILES) {
                 const src = path.join(srcDir, file);
                 if (fs.existsSync(src)) {
-                    fs.copyFileSync(src, path.join(tmpDest, file));
+                    await fs.promises.copyFile(src, path.join(tmpDest, file));
                 }
             }
             const glbSrc = path.join(srcDir, ARCHIVE_GLB);
             if (fs.existsSync(glbSrc)) {
-                fs.mkdirSync(path.join(tmpDest, path.dirname(ARCHIVE_GLB)), { recursive: true });
-                fs.copyFileSync(glbSrc, path.join(tmpDest, ARCHIVE_GLB));
+                await fs.promises.mkdir(path.join(tmpDest, path.dirname(ARCHIVE_GLB)), { recursive: true });
+                await fs.promises.copyFile(glbSrc, path.join(tmpDest, ARCHIVE_GLB));
             }
             this.copyReportCharts(srcDir, tmpDest);
 
             // 若为 split-merge 任务，根目录没有 3d_tiles/model，需要从 submodels/*/3d_tiles/model 归档并合成根 tileset.json
-            const mergedModelInfo = archiveAndMergeSubmodelModels(srcDir, path.join(tmpDest, '3d_tiles', 'model'));
+            const mergedModelInfo = await archiveAndMergeSubmodelModels(srcDir, path.join(tmpDest, '3d_tiles', 'model'));
             if (mergedModelInfo) {
                 this.logger.log(
                     `🧩 [${odmUuid}] 分块任务已归档并合成 3D Tiles 根索引 (${mergedModelInfo.submodelCount} 个子块, ${mergedModelInfo.childCount} 个根节点)`,
@@ -1281,19 +1313,65 @@ export class ReconstructionService implements OnModuleInit {
             const prevTerrainDir = path.join(finalDest, 'terrain_tiles');
             const tmpTerrainDir = path.join(tmpDest, 'terrain_tiles');
             if (fs.existsSync(prevTerrainDir) && !fs.existsSync(tmpTerrainDir)) {
-                fs.cpSync(prevTerrainDir, tmpTerrainDir, { recursive: true, force: true });
+                await fs.promises.cp(prevTerrainDir, tmpTerrainDir, { recursive: true, force: true });
+            }
+
+            if (!this.isArchiveComplete(srcDir, tmpDest)) {
+                throw new Error('临时归档目录缺少预期的主成果文件');
             }
 
             if (fs.existsSync(finalDest)) {
-                fs.rmSync(finalDest, { recursive: true, force: true });
+                fs.renameSync(finalDest, bakDest);
+                movedOldToBak = true;
             }
-            fs.renameSync(tmpDest, finalDest);
-            this.logger.log(`📦 [${odmUuid}] 成果已归档至 ${finalDest}`);
-        } catch (err: any) {
-            this.logger.error(`❌ [${odmUuid}] 成果归档失败: ${err?.message || err}`);
             try {
-                fs.rmSync(tmpDest, { recursive: true, force: true });
-            } catch {}
+                fs.renameSync(tmpDest, finalDest);
+            } catch (swapErr) {
+                if (movedOldToBak && fs.existsSync(bakDest) && !fs.existsSync(finalDest)) {
+                    try {
+                        fs.renameSync(bakDest, finalDest);
+                    } catch (restoreErr: any) {
+                        this.logger.error(
+                            `❌ [${odmUuid}] 还原旧归档备份失败 (${bakDest}): ${restoreErr?.message || restoreErr}`,
+                        );
+                    }
+                }
+                throw swapErr;
+            }
+
+            if (!this.isArchiveComplete(srcDir, finalDest)) {
+                this.logger.error(`❌ [${odmUuid}] 归档后完整性校验失败: ${finalDest}`);
+                if (movedOldToBak && fs.existsSync(bakDest)) {
+                    try {
+                        if (fs.existsSync(finalDest)) {
+                            fs.rmSync(finalDest, { recursive: true, force: true });
+                        }
+                        fs.renameSync(bakDest, finalDest);
+                        this.logger.warn(`↩️ [${odmUuid}] 已从备份还原旧归档: ${finalDest}`);
+                    } catch (restoreErr: any) {
+                        this.logger.error(
+                            `❌ [${odmUuid}] 校验失败后还原旧归档备份失败 (${bakDest}): ${restoreErr?.message || restoreErr}`,
+                        );
+                    }
+                }
+                return false;
+            }
+
+            if (movedOldToBak && fs.existsSync(bakDest)) {
+                try {
+                    fs.rmSync(bakDest, { recursive: true, force: true });
+                } catch (cleanupErr: any) {
+                    this.logger.warn(`⚠️ [${odmUuid}] 清理旧归档备份 ${bakDest} 失败: ${cleanupErr?.message || cleanupErr}`);
+                }
+            }
+
+            this.logger.log(`📦 [${odmUuid}] 成果已归档至 ${finalDest}`);
+            return true;
+        } catch (err: any) {
+            this.logger.error(
+                `❌ [${odmUuid}] 成果归档失败（已保留临时目录 ${tmpDest} 与引擎缓存）: ${err?.message || err}`,
+            );
+            return false;
         }
     }
 
@@ -1416,8 +1494,6 @@ export class ReconstructionService implements OnModuleInit {
         const hasReportPdf = Boolean(resolveTaskFile('odm_report', 'report.pdf'));
         const hasPointcloudTiles = Boolean(resolveTaskFile('3d_tiles', 'pointcloud', 'tileset.json'));
         const hasModelTiles = Boolean(resolveTaskFile('3d_tiles', 'model', 'tileset.json'));
-        // KTX2 压缩版优先：纹理显存降约 87%，避免大模型缓存抖动/缺块
-        const hasModelKtx2 = Boolean(resolveTaskFile('3d_tiles', 'model_ktx2', 'tileset.json'));
         const hasGlb = Boolean(resolveTaskFile('odm_texturing', 'odm_textured_model_geo.glb'));
         const hasDsm = Boolean(resolveTaskFile('odm_dem', 'dsm.tif'));
         const hasDtm = Boolean(resolveTaskFile('odm_dem', 'dtm.tif'));
@@ -1440,7 +1516,6 @@ export class ReconstructionService implements OnModuleInit {
             hasReportPdf,
             hasPointcloudTiles,
             hasModelTiles,
-            hasModelKtx2,
             hasGlb,
             hasDsm,
             hasDtm,
@@ -1460,11 +1535,7 @@ export class ReconstructionService implements OnModuleInit {
                 hasDtm,
                 hasDsm,
                 reportPdf: hasReportPdf ? `${urlPrefix}/odm_report/report.pdf` : null,
-                modelTiles: hasModelKtx2
-                    ? `${urlPrefix}/3d_tiles/model_ktx2/tileset.json`
-                    : hasModelTiles
-                        ? `${urlPrefix}/3d_tiles/model/tileset.json`
-                        : null,
+                modelTiles: hasModelTiles ? `${urlPrefix}/3d_tiles/model/tileset.json` : null,
                 pointcloudTiles: hasPointcloudTiles ? `${urlPrefix}/3d_tiles/pointcloud/tileset.json` : null,
                 glb: hasGlb ? `${urlPrefix}/odm_texturing/odm_textured_model_geo.glb` : null,
                 shotsGeojson: hasShotsGeojson ? `${urlPrefix}/odm_report/shots.geojson` : null,
@@ -1510,7 +1581,7 @@ export class ReconstructionService implements OnModuleInit {
     /**
      * 查询任务详情（同时从 NodeODM 获取引擎实时状态）
      */
-    async findOne(id: string) {
+    private async getTaskEntityOrThrow(id: string): Promise<ReconstructionTask> {
         const task = await this.taskRepo.findOne({ where: { id } });
         if (!task) {
             throw new NotFoundException(`任务不存在: ${id}`);
@@ -1519,10 +1590,29 @@ export class ReconstructionService implements OnModuleInit {
     }
 
     /**
+     * 查询任务详情（同步以磁盘实际产物覆盖历史 tilesetUrl，保证新旧任务走单一入口）
+     */
+    async findOne(id: string) {
+        const task = await this.getTaskEntityOrThrow(id);
+        if (task.status !== ReconstructionStatus.SUCCESS || !task.odmUuid) {
+            return task;
+        }
+        const info = this.inspectTaskArtifacts(task.odmUuid);
+        const resolvedTilesetUrl = info ? info.urls.modelTiles || info.urls.pointcloudTiles : task.tilesetUrl;
+        return {
+            ...task,
+            tilesetUrl: resolvedTilesetUrl,
+            artifacts: info?.urls || null,
+            terrainSlicing: this.activeTerrainJobs.has(task.odmUuid),
+            terrainError: this.terrainErrors.get(task.odmUuid) || null,
+        };
+    }
+
+    /**
      * 获取任务的结构化中文质检报告数据（兼容历史归档与引擎缓存兜底）
      */
     async getTaskReport(id: string) {
-        const task = await this.findOne(id);
+        const task = await this.getTaskEntityOrThrow(id);
         if (!task.odmUuid) {
             throw new BadRequestException('该任务尚未提交至 NodeODM 引擎，暂无质检报告数据');
         }
@@ -1561,7 +1651,6 @@ export class ReconstructionService implements OnModuleInit {
         const {
             hasPointcloudTiles,
             hasModelTiles,
-            hasModelKtx2,
             hasGlb,
             hasDsm,
             hasDtm,
@@ -1709,7 +1798,7 @@ export class ReconstructionService implements OnModuleInit {
      * 手动触发指定已完成任务的离线地形切片（兼用于历史存量任务补切）
      */
     async generateTerrainTilesByTaskId(id: string, force = false, maxZoom?: number) {
-        const task = await this.findOne(id);
+        const task = await this.getTaskEntityOrThrow(id);
         if (!task.odmUuid) {
             throw new BadRequestException('该任务尚无引擎成果目录');
         }
@@ -1744,7 +1833,7 @@ export class ReconstructionService implements OnModuleInit {
      * 获取任务的实时控制台日志
      */
     async getTaskLogs(id: string, lines = 50) {
-        const task = await this.findOne(id);
+        const task = await this.getTaskEntityOrThrow(id);
         if (!task.odmUuid) {
             return { logs: ['任务尚未提交到 NodeODM 引擎'] };
         }
@@ -1765,7 +1854,7 @@ export class ReconstructionService implements OnModuleInit {
      * 手动取消任务
      */
     async cancelTask(id: string) {
-        const task = await this.findOne(id);
+        const task = await this.getTaskEntityOrThrow(id);
         if (task.odmUuid) {
             this.terrainErrors.delete(task.odmUuid);
             try {
@@ -1799,7 +1888,7 @@ export class ReconstructionService implements OnModuleInit {
      * 删除任务记录及本地所有成果与中间缓存（100% 彻底清理）
      */
     async removeTask(id: string) {
-        const task = await this.findOne(id);
+        const task = await this.getTaskEntityOrThrow(id);
         if (this.activePollers.has(id)) {
             clearInterval(this.activePollers.get(id)!);
             this.activePollers.delete(id);

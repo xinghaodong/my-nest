@@ -25,30 +25,43 @@ async function bootstrap() {
     });
 
     // 静态资源跨域与缓存响应头配置（解决 Cesium 3D Tiles / b3dm / quantized-mesh .terrain 跨域与 gzip 解析问题）
-    const staticOptions = {
-        setHeaders: (res: any, filePath: string) => {
-            res.setHeader('Access-Control-Allow-Origin', '*');
-            res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
-            res.setHeader('Access-Control-Allow-Headers', '*');
-            if (typeof filePath === 'string') {
-                const lower = filePath.toLowerCase();
-                if (lower.endsWith('.terrain')) {
-                    res.setHeader('Content-Type', 'application/vnd.quantized-mesh');
-                    // ctb-tile 输出的 .terrain 默认为 gzip 压缩二进制，若未带 Content-Encoding: gzip，浏览器不会自动解压
-                    try {
-                        const fd = fs.openSync(filePath, 'r');
-                        const head = Buffer.alloc(2);
-                        const bytesRead = fs.readSync(fd, head, 0, 2, 0);
-                        fs.closeSync(fd);
-                        if (bytesRead === 2 && head[0] === 0x1f && head[1] === 0x8b) {
-                            res.setHeader('Content-Encoding', 'gzip');
-                        }
-                    } catch {}
-                } else if (lower.endsWith('layer.json') || lower.endsWith('extent.json')) {
-                    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    const IMMUTABLE_TILE_ASSET_RE = /\.(glb|b3dm|pnts|i3dm|cmpt|ktx2|webp|png|jpe?g|bin|terrain)$/i;
+    const setCommonStaticHeaders = (res: any, filePath: string, enableTileCache = false) => {
+        res.setHeader('Access-Control-Allow-Origin', '*');
+        res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+        res.setHeader('Access-Control-Allow-Headers', '*');
+        if (typeof filePath === 'string') {
+            const lower = filePath.toLowerCase();
+            if (lower.endsWith('.terrain')) {
+                res.setHeader('Content-Type', 'application/vnd.quantized-mesh');
+                // ctb-tile 输出的 .terrain 默认为 gzip 压缩二进制，若未带 Content-Encoding: gzip，浏览器不会自动解压
+                try {
+                    const fd = fs.openSync(filePath, 'r');
+                    const head = Buffer.alloc(2);
+                    const bytesRead = fs.readSync(fd, head, 0, 2, 0);
+                    fs.closeSync(fd);
+                    if (bytesRead === 2 && head[0] === 0x1f && head[1] === 0x8b) {
+                        res.setHeader('Content-Encoding', 'gzip');
+                    }
+                } catch {}
+            } else if (lower.endsWith('layer.json') || lower.endsWith('extent.json')) {
+                res.setHeader('Content-Type', 'application/json; charset=utf-8');
+            }
+
+            if (enableTileCache) {
+                if (lower.endsWith('.json')) {
+                    res.setHeader('Cache-Control', 'no-cache');
+                } else if (IMMUTABLE_TILE_ASSET_RE.test(lower)) {
+                    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
                 }
             }
-        },
+        }
+    };
+    const staticOptions = {
+        setHeaders: (res: any, filePath: string) => setCommonStaticHeaders(res, filePath, false),
+    };
+    const modelsStaticOptions = {
+        setHeaders: (res: any, filePath: string) => setCommonStaticHeaders(res, filePath, true),
     };
 
     // 静态资源托管：上传附件目录
@@ -68,10 +81,10 @@ async function bootstrap() {
     if (!fs.existsSync(odmDataPath)) {
         fs.mkdirSync(odmDataPath, { recursive: true });
     }
-    app.useStaticAssets(modelsPath, { prefix: '/models', ...staticOptions });
-    app.useStaticAssets(modelsPath, { prefix: '/api/models', ...staticOptions });
-    app.useStaticAssets(odmDataPath, { prefix: '/models', ...staticOptions });
-    app.useStaticAssets(odmDataPath, { prefix: '/api/models', ...staticOptions });
+    app.useStaticAssets(modelsPath, { prefix: '/models', ...modelsStaticOptions });
+    app.useStaticAssets(modelsPath, { prefix: '/api/models', ...modelsStaticOptions });
+    app.useStaticAssets(odmDataPath, { prefix: '/models', ...modelsStaticOptions });
+    app.useStaticAssets(odmDataPath, { prefix: '/api/models', ...modelsStaticOptions });
 
     app.setGlobalPrefix('api');
 

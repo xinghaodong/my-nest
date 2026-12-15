@@ -504,7 +504,7 @@ async function sliceSingleDemToQuantizedMesh(
         try {
             fs.renameSync(outDir, targetDir);
         } catch {
-            fs.cpSync(outDir, targetDir, { recursive: true, force: true });
+            await fs.promises.cp(outDir, targetDir, { recursive: true, force: true });
         }
 
         logger.log(
