@@ -166,6 +166,90 @@ npm run start:prod
 
 ---
 
+## 🚢 部署与 CI/CD
+
+本仓库采用「GitHub Actions 构建镜像 → GHCR → 服务器拉取运行」的方式，服务器不参与编译，只负责拉取镜像并重建容器。
+
+### 流水线
+
+```text
+git push nestmain
+  └─ GitHub Actions（.github/workflows/node.js.yml）
+       ├─ 使用根目录 Dockerfile 构建镜像
+       ├─ 推送 ghcr.io/xinghaodong/my-nest:latest / :<sha>
+       └─ SSH 执行服务器 /opt/app/deploy.sh
+            └─ docker compose pull web api && docker compose up -d
+```
+
+前端仓库 [vue-vite](https://github.com/xinghaodong/vue-vite) 同理（push 到 `master`），两个仓库共用服务器上的 `/opt/app/deploy.sh`。
+
+### 文件职责
+
+| 文件 | 作用 |
+|---|---|
+| `.github/workflows/node.js.yml` | 唯一的 CI/CD 工作流（文件名是历史遗留，内容为 Docker 构建与部署） |
+| `Dockerfile` | 后端生产镜像（多阶段构建） |
+| `.dockerignore` | 排除 `.git`、`.env*`、`uploads`、`deploy`、`docs` 等，避免进入镜像 |
+| `deploy/init-server.sh` | 服务器**一次性**初始化：Docker、deploy 用户、受限密钥、`.env`、首次启动 |
+| `deploy/deploy.sh` | 每次发版执行：拉取 web/api 镜像并重建，MySQL/Redis 不动 |
+| `deploy/docker-compose.yml` | 服务器生产编排（web / api / mysql / redis） |
+
+> 根目录不再保留 `docker-compose.yml`：它只是 2025 年的旧阿里云模板，未被任何流程引用。
+
+### 一次性初始化（服务器）
+
+前置条件：Ubuntu、可 root 登录、准备好 GitHub Actions 用的部署公钥。
+
+```bash
+DEPLOY_PUBKEY='ssh-ed25519 AAAA... github-actions-deploy' \
+PUBLIC_URL='https://app.myxhd.cc.cd/' \
+bash deploy/init-server.sh
+```
+
+脚本会完成：
+
+1. 配置 2G swap、安装 Docker；
+2. 创建 `deploy` 用户，并用 forced command 把部署密钥限制为只能执行 `/opt/app/deploy.sh`；
+3. 下载 `docker-compose.yml` / `deploy.sh` 到 `/opt/app`；
+4. 生成 `/opt/app/.env`（随机数据库/JWT/Redis 密码，权限 600）；
+5. 拉取镜像并启动；数据库为空时导入初始数据。
+
+### 日常发布
+
+push 到默认分支 `nestmain` 即自动发布，也可以在 GitHub Actions 页面手动触发 **Run workflow**（`workflow_dispatch`）。
+
+```bash
+git push origin nestmain
+```
+
+### 手动发布 / 回滚
+
+```bash
+cd /opt/app
+docker compose pull web api
+docker compose up -d
+docker image prune -f
+```
+
+回滚：把 `deploy/docker-compose.yml` 中 `web` / `api` 的 `image` 改成某次构建的 `:<sha>` 标签（workflow 每次都会推送短 sha），再执行 `docker compose up -d`。
+
+### GitHub Secrets
+
+| Secret | 用途 |
+|---|---|
+| `SERVER_IP` | 服务器地址 |
+| `SSH_PRIVATE_KEY` | 与 `DEPLOY_PUBKEY` 配对的私钥 |
+
+### 注意事项
+
+- GHCR 镜像若为私有，服务器需先 `docker login ghcr.io`（或在 GitHub Packages 中把包设为 Public）；
+- `deploy.sh` 只拉取 `web` / `api`，不会升级 MySQL/Redis；数据库结构变更请单独备份并迁移；
+- 不要提交 `.env` 或真实密钥；生产密钥只存在于 GitHub Secrets 与服务器 `/opt/app/.env`；
+- 初始化脚本不会修改 443 规则（可与其他服务共存，如 Reality/Hysteria）；
+- 仅改文档/脚本且不希望触发部署时，可在提交信息中加 `[skip ci]`。
+
+---
+
 ## 🔗 相关链接
 
 - 前端项目地址：[https://github.com/xinghaodong/vue-vite](https://github.com/xinghaodong/vue-vite)
