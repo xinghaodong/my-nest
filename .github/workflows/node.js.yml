@@ -2,31 +2,31 @@ name: Docker CI/CD
 
 on:
   push:
-    branches: ['nestmain']
+    branches: ['nestmain'] # 推默认分支 → 构建并部署
   pull_request:
-    branches: ['nestmain']
-  workflow_dispatch:
+    branches: ['nestmain']  # 开 PR → 只构建，不部署
+  workflow_dispatch:  # 网页上手动点 Run workflow
 
 permissions:
-  contents: read
-  packages: write
+  contents: read   # 只读代码
+  packages: write # 允许往 GHCR 推镜像
 
 concurrency:
   group: docker-my-nest-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: false  # 同一分支不并发部署，后来的排队
 
 jobs:
   build-and-deploy:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v5 #把仓库代码拉进 GitHub 的构建机
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v3 #准备 BuildKit 构建器（支持缓存、多阶段）
 
       - name: Log in to GHCR
         if: github.event_name != 'pull_request'
-        uses: docker/login-action@v3
+        uses: docker/login-action@v3 #登录 ghcr.io，用自动的 GITHUB_TOKEN
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -34,7 +34,7 @@ jobs:
 
       - name: Image metadata
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v5 #生成镜像名和标签：latest（仅默认分支）+ sha-xxxxxx（每次都有）
         with:
           images: ghcr.io/xinghaodong/my-nest
           tags: |
@@ -42,7 +42,7 @@ jobs:
             type=sha,format=short
 
       - name: Build and push image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v6 #用根目录 Dockerfile 构建镜像并推送；带 GHA 层缓存
         with:
           context: .
           push: ${{ github.event_name != 'pull_request' }}
@@ -55,7 +55,7 @@ jobs:
       # container. The deploy key is restricted to this one command.
       - name: Deploy to server
         if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
-        uses: appleboy/ssh-action@v1.2.0
+        uses: appleboy/ssh-action@v1.2.0 #SSH 到服务器执行 /opt/app/deploy.sh
         with:
           host: ${{ secrets.SERVER_IP }}
           username: deploy
