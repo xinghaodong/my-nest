@@ -828,14 +828,51 @@ def _utm_crs_for_lon_lat(lon, lat):
     return CRS.from_epsg(epsg)
 
 
-def _tiling_from_max_dim(max_dim):
-    leaf_floor = _get_env_float("ODM_3D_TILES_LEAF", 32.0)
-    max_finest = _get_env_int("ODM_3D_TILES_MAX_FINEST", 6, minimum=1, maximum=10)
+def _resolve_tiles_opts(args):
+    if args is None:
+        return {}
+    opts = {}
+    leaf = getattr(args, "3d_tiles_leaf", None)
+    if leaf is not None:
+        try:
+            v = float(leaf)
+            if math.isfinite(v) and v > 0:
+                opts["leaf"] = max(4.0, v)
+        except (TypeError, ValueError):
+            pass
+    max_finest = getattr(args, "3d_tiles_max_finest", None)
+    if max_finest is not None:
+        try:
+            opts["max_finest"] = max(1, min(10, int(max_finest)))
+        except (TypeError, ValueError):
+            pass
+    max_tex = getattr(args, "3d_tiles_max_texture_size", None)
+    if max_tex is not None:
+        try:
+            opts["max_texture_size"] = max(256, min(8192, int(max_tex)))
+        except (TypeError, ValueError):
+            pass
+    return opts
+
+
+def _tiling_from_max_dim(max_dim, tiles_opts=None):
+    opts = tiles_opts or {}
+    leaf_floor = opts.get("leaf")
+    if leaf_floor is None:
+        leaf_floor = _get_env_float("ODM_3D_TILES_LEAF", 32.0)
+    leaf_floor = max(4.0, float(leaf_floor))
+
+    max_finest = opts.get("max_finest")
+    if max_finest is None:
+        max_finest = _get_env_int("ODM_3D_TILES_MAX_FINEST", 8, minimum=1, maximum=10)
+    max_finest = max(1, min(10, int(max_finest)))
 
     if not math.isfinite(max_dim) or max_dim <= 0:
         return 0, 3, 0.0
 
-    leaf = max(leaf_floor, max_dim / 32.0)
+    # Cap leaf floor against 2^max_finest grid so large scenes can genuinely reach 8+ layers.
+    max_grid = float(1 << max_finest)
+    leaf = max(leaf_floor, max_dim / max_grid)
     if max_dim <= leaf:
         finest_raw = 0
     else:
@@ -851,9 +888,9 @@ def _tiling_from_max_dim(max_dim):
     return divisions, lods, max_dim
 
 
-def _compute_adaptive_tiling(model_bounds_file, override_max_dim=None):
+def _compute_adaptive_tiling(model_bounds_file, override_max_dim=None, tiles_opts=None):
     if override_max_dim is not None and math.isfinite(override_max_dim) and override_max_dim > 0:
-        return _tiling_from_max_dim(override_max_dim)
+        return _tiling_from_max_dim(override_max_dim, tiles_opts=tiles_opts)
 
     if model_bounds_file is None or not os.path.isfile(model_bounds_file):
         log.WARNING("Bounds file missing (%s); fallback to lods=3, divisions=0" % model_bounds_file)
@@ -884,7 +921,7 @@ def _compute_adaptive_tiling(model_bounds_file, override_max_dim=None):
             if not math.isfinite(max_dim) or max_dim <= 0:
                 log.WARNING("Non-positive bounds extent (%.4f) in %s; fallback to lods=3, divisions=0" % (max_dim, model_bounds_file))
                 return 0, 3, 0.0
-            return _tiling_from_max_dim(max_dim)
+            return _tiling_from_max_dim(max_dim, tiles_opts=tiles_opts)
     except Exception as e:
         log.WARNING("Cannot parse bounds %s (%s); fallback to lods=3, divisions=0" % (model_bounds_file, str(e)))
         return 0, 3, 0.0
@@ -924,6 +961,7 @@ def build_textured_model(
     rerun=False,
     utm_to_enu=None,
     clip_eval_fn=None,
+    tiles_opts=None,
 ):
     if not os.path.isfile(input_obj):
         log.WARNING("No input OBJ file to process")
@@ -965,12 +1003,18 @@ def build_textured_model(
             tmp_obj = None
 
     try:
-        divisions, lods, max_dim = _compute_adaptive_tiling(model_bounds_file, override_max_dim=override_max_dim)
+        divisions, lods, max_dim = _compute_adaptive_tiling(
+            model_bounds_file, override_max_dim=override_max_dim, tiles_opts=tiles_opts
+        )
 
         container_fmt = os.environ.get("ODM_3D_TILES_FORMAT", "glb").strip().lower()
         container_flag = "--b3dm" if container_fmt == "b3dm" else "--glb"
         texture_format = os.environ.get("ODM_3D_TILES_TEXTURE_FORMAT", "Ktx2").strip() or "Ktx2"
-        max_texture_size = _get_env_int("ODM_3D_TILES_MAX_TEXTURE_SIZE", 2048, minimum=256, maximum=8192)
+        max_texture_size = (tiles_opts or {}).get("max_texture_size")
+        if max_texture_size is None:
+            max_texture_size = _get_env_int("ODM_3D_TILES_MAX_TEXTURE_SIZE", 2048, minimum=256, maximum=8192)
+        else:
+            max_texture_size = max(256, min(8192, int(max_texture_size)))
         lod_texture_scale = _get_env_float("ODM_3D_TILES_LOD_TEXTURE_SCALE", 0.5)
         single_material_raw = os.environ.get("ODM_3D_TILES_SINGLE_MATERIAL", "1").strip().lower()
         use_single_material = single_material_raw not in ("0", "false", "no", "off")
@@ -1050,7 +1094,7 @@ def build_pointcloud(input_pointcloud, output_path, max_concurrency, rerun=False
         log.WARNING("Cannot build 3D tiles point cloud: %s" % str(e))
 
 
-def _build_model_for_tree(tree, rerun=False):
+def _build_model_for_tree(tree, rerun=False, tiles_opts=None):
     tiles_output_path = tree.ogc_tiles
     model_output_path = os.path.join(tiles_output_path, "model")
 
@@ -1097,12 +1141,14 @@ def _build_model_for_tree(tree, rerun=False):
         rerun,
         utm_to_enu=utm_to_enu,
         clip_eval_fn=clip_eval_fn,
+        tiles_opts=tiles_opts,
     )
 
 
 def build_3dtiles(args, tree, reconstruction, rerun=False):
     tiles_output_path = tree.ogc_tiles
     pointcloud_output_path = os.path.join(tiles_output_path, "pointcloud")
+    tiles_opts = _resolve_tiles_opts(args)
 
     if rerun and os.path.exists(tiles_output_path):
         shutil.rmtree(tiles_output_path)
@@ -1127,11 +1173,11 @@ def build_3dtiles(args, tree, reconstruction, rerun=False):
             for sub_name in sub_entries:
                 sub_dir = os.path.join(tree.submodels_path, sub_name)
                 sub_tree = types.ODM_Tree(sub_dir)
-                _build_model_for_tree(sub_tree, rerun=rerun)
+                _build_model_for_tree(sub_tree, rerun=rerun, tiles_opts=tiles_opts)
         else:
-            _build_model_for_tree(tree, rerun=rerun)
+            _build_model_for_tree(tree, rerun=rerun, tiles_opts=tiles_opts)
     else:
-        _build_model_for_tree(tree, rerun=rerun)
+        _build_model_for_tree(tree, rerun=rerun, tiles_opts=tiles_opts)
 
     # Point cloud
     if not os.path.isdir(pointcloud_output_path) or rerun:
