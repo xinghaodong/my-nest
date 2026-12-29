@@ -1,0 +1,1477 @@
+import {
+    BadRequestException,
+    Injectable,
+    Logger,
+    ServiceUnavailableException,
+} from '@nestjs/common';
+import { useAgentLlm } from '../common/llm/use-agent-llm';
+import { ConfirmPlaceSelectionDto, RouteChatContextDto, RouteChatDto } from './dto/route-chat.dto';
+import { haversineDistanceM } from './planner/geo-math';
+import { RoutePlannerService } from './route-planner.service';
+
+export type ChatStatus = 'need_info' | 'need_disambiguation' | 'planned' | 'error';
+export type IntentSource = 'llm' | 'rule-fallback';
+
+export interface ParsedRouteIntent {
+    dockName: string | null;
+    targetNames: string[];
+    toName: string | null;
+    viaRoadNames: string[];
+    returnToHome: boolean | null;
+    avoidWarningZones: boolean | null;
+    cruiseHeight: number | null;
+    heightMode: 'RELATIVE' | 'ASL' | null;
+    speed: number | null;
+    safetyMargin: number | null;
+    actionHint: 'plan' | 'clarify' | 'reset';
+    missingFields: string[];
+}
+
+export interface PlaceCandidate {
+    id: string;
+    name: string;
+    type: string;
+    lon: number;
+    lat: number;
+    source?: string;
+    address?: string;
+}
+
+export interface UnmatchedPlaceEntry {
+    role: 'dock' | 'target' | 'to';
+    query: string;
+}
+
+export interface ChatQuestion {
+    field: 'dock' | 'target' | 'cruiseHeight' | 'speed' | 'place_not_found' | 'reset';
+    label: string;
+    prompt: string;
+    suggestions: string[];
+}
+
+export interface ChatAmbiguity {
+    role: 'dock' | 'target' | 'to';
+    query: string;
+    candidates: PlaceCandidate[];
+}
+
+export interface ResolvedPlaces {
+    dock: PlaceCandidate | null;
+    targets: PlaceCandidate[];
+    to: PlaceCandidate | null;
+    viaRoads: string[];
+}
+
+export interface RouteChatResponse {
+    status: ChatStatus;
+    reply: string;
+    intentSource: IntentSource;
+    parsedIntent: ParsedRouteIntent;
+    questions: ChatQuestion[];
+    ambiguities: ChatAmbiguity[];
+    resolvedPlaces: ResolvedPlaces;
+    warnings: string[];
+    routeResult?: any;
+    errorCode?: string;
+    action?: 'reset';
+    strippedForbiddenFields?: string[];
+    unmatchedPlaces?: UnmatchedPlaceEntry[];
+}
+
+const FORBIDDEN_KEYS_LOWER = new Set([
+    'lon',
+    'lat',
+    'lng',
+    'long',
+    'longitude',
+    'latitude',
+    'coord',
+    'coords',
+    'coordinate',
+    'coordinates',
+    'geometry',
+    'geom',
+    'geojson',
+    'location',
+    'point',
+    'points',
+    'waypoint',
+    'waypoints',
+    'route',
+    'path',
+    'totaldistancem',
+    'totaldistance',
+    'estimatedtimesec',
+    'estimatedtime',
+    'estimatedbatterypct',
+    'remainingbatterypct',
+    'battery',
+    'distance',
+    'duration',
+]);
+
+const ALLOWED_MISSING_FIELDS = new Set(['dock', 'target', 'to', 'cruiseHeight', 'speed', 'safetyMargin']);
+
+const ROAD_SUFFIX_RE = /(?:大街|大道|主干道|快速路|高速|高架|环路|公路|路|街|巷|桥)$/;
+
+const PLACEHOLDER_PLACE_RE =
+    /^(?:地图|地图点\s*\d*|地图选点|地图点选|地图坐标|地图标记|已选坐标|已选位置|当前位置|当前机巢|当前起点|当前终点|起点|终点|机巢|起飞点|降落点|目标点|目标终点|自定义机巢|自定义点|自定义起点|自定义终点|自定义位置|巡检点\s*\d*|目标\s*\d*|选点\s*\d*|未知地点|未命名|null|undefined)$/i;
+
+const COORD_TEXT_RE = /^-?\d+(?:\.\d+)?\s*[,，\s]\s*-?\d+(?:\.\d+)?$/;
+
+/**
+ * 判断地点名称是否为前端地图点选/上下文占位符（禁止送入 LLM 充当地名或拿去 PostGIS 查库）
+ */
+export function isPlaceholderPlaceName(raw?: string | null): boolean {
+    if (!raw || typeof raw !== 'string') return true;
+    const clean = raw.replace(/^[“"'「『（(【\[]+|[”"'」』）)】\]，,。；;：:\s]+$/g, '').trim();
+    if (!clean) return true;
+    if (PLACEHOLDER_PLACE_RE.test(clean)) return true;
+    if (COORD_TEXT_RE.test(clean)) return true;
+    return false;
+}
+
+const LLM_SYSTEM_PROMPT = `你是无人机航线规划系统的意图解析器（适配 DJI Matrice 4TD 机巢无人机）。
+你的唯一职责是将用户的自然语言指令解析为严格的 JSON 结构化意图对象。
+
+【安全与解析铁律 - 绝对遵守】
+1. 严禁输出任何经纬度、坐标数字、坐标数组、geom、waypoints、path。
+2. 严禁编造里程、耗时、航点数、电量等数值。
+3. 若上下文显示用户已在地图选定坐标（如 hasDock=true 且 dockName=null），不要将“地图/地图点/地图选点/当前机巢/起点/终点”等占位词输出到 dockName/targetNames/toName，保持为 null/[] 即可；仅当用户最新指令明确说出新的真实地名时才填写。
+4. 若用户说“去 A 之前先去 B”或“在 A 前面加上 B”，必须保留当前上下文其他航点并把 B 插在 A 前面放入 targetNames。
+5. 只有用户明确说“沿着/沿/顺着/贴着 XX 路”时才填入 viaRoadNames；若说“先去/再去/去/飞到 长风街”这类出行目标，优先放入 targetNames 而非 viaRoadNames。
+6. 只能输出以下白名单字段的纯 JSON 对象，不要附加解释或 Markdown：
+{
+  "dockName": string | null,        // 起飞/降落机巢名称（如"迎泽公园"），未提及为 null
+  "targetNames": string[],          // 巡检目标地点名称数组（如["太原站","五一广场"]），未提及为 []
+  "toName": string | null,          // 仅当用户明确要求单程不返航且飞向不同终点时填写，否则为 null
+  "viaRoadNames": string[],         // 沿途飞行的道路名称数组（如["迎泽大街"]），未提及为 []
+  "returnToHome": boolean | null,   // 是否闭环返航机巢；说返航/闭环/往返/巡检一圈为 true，说不返航/单程为 false，未提及为 null
+  "avoidWarningZones": boolean | null, // 是否避开/绕过警示区；说避开/绕过/绕开警示区为 true，说允许穿过/不避开警示区为 false，未提及为 null
+  "cruiseHeight": number | null,    // 飞行高度数值（米，20~4500），未提及为 null
+  "heightMode": "RELATIVE" | "ASL" | null, // 提到海拔/ASL 为 "ASL"，提到相对/离地为 "RELATIVE"，未提及为 null
+  "speed": number | null,           // 飞行速度（m/s，1~21），未提及为 null
+  "safetyMargin": number | null,    // 安全余量/避障距离（米，10~200），未提及为 null
+  "actionHint": "plan" | "clarify" | "reset", // 清空重置为 "reset"，其余规划/补充参数为 "plan"
+  "missingFields": string[]         // 认为用户未明确提供的字段名（如 ["target","cruiseHeight","speed"]）
+}`;
+
+function createEmptyIntent(): ParsedRouteIntent {
+    return {
+        dockName: null,
+        targetNames: [],
+        toName: null,
+        viaRoadNames: [],
+        returnToHome: null,
+        avoidWarningZones: null,
+        cruiseHeight: null,
+        heightMode: null,
+        speed: null,
+        safetyMargin: null,
+        actionHint: 'plan',
+        missingFields: [],
+    };
+}
+
+function stripOuterUnmatchedBrackets(text: string): string {
+    let s = text;
+    const pairs: Array<[string, string]> = [
+        ['(', ')'],
+        ['（', '）'],
+    ];
+    let changed = true;
+    while (changed && s.length >= 2) {
+        changed = false;
+        for (const [open, close] of pairs) {
+            if (s.startsWith(open) && s.endsWith(close)) {
+                let depth = 0;
+                let wrapsWhole = true;
+                for (let i = 0; i < s.length - 1; i++) {
+                    if (s[i] === open) depth++;
+                    else if (s[i] === close) depth--;
+                    if (depth === 0) {
+                        wrapsWhole = false;
+                        break;
+                    }
+                }
+                if (wrapsWhole) {
+                    s = s.slice(1, -1).trim();
+                    changed = true;
+                    break;
+                }
+            }
+        }
+    }
+    while (s.startsWith('(') || s.startsWith('（')) {
+        const ch = s[0];
+        const close = ch === '(' ? ')' : '）';
+        const openCount = s.split(ch).length - 1;
+        const closeCount = s.split(close).length - 1;
+        if (openCount > closeCount) s = s.slice(1).trim();
+        else break;
+    }
+    while (s.endsWith(')') || s.endsWith('）')) {
+        const ch = s[s.length - 1];
+        const open = ch === ')' ? '(' : '（';
+        const openCount = s.split(open).length - 1;
+        const closeCount = s.split(ch).length - 1;
+        if (closeCount > openCount) s = s.slice(0, -1).trim();
+        else break;
+    }
+    return s;
+}
+
+function cleanPlaceToken(raw: string): string {
+    const cleaned = (raw || '')
+        .trim()
+        .replace(/^(?:帮我|请|麻烦)?(?:规划|生成|设计|制定|创建)(?:一条|一个|一下)?/g, '')
+        .replace(/^(?:从|由|在|去|到|至|飞往|飞向|飞到|到达|巡检|经过|经由|沿着|沿|顺着|贴着|并|且|并且|再|然后|以及|和|与|及|还有)/g, '')
+        .replace(/的?(?:航线|路线|任务|方案|飞行计划)$/g, '')
+        .replace(/(?:的?机巢|的?机场|的?起飞点|起飞|出发|返航|返回|回去|闭环|一圈|看看|拍一下|一下|附近|周边|这里|那里)$/g, '')
+        .replace(/(?:并|且|并且|然后|接着|随后|最后|顺便|同时|再|以及|和|与|及)+$/g, '')
+        .replace(/^[“"'「『，,。；;：:\s]+|[”"'」』，,。；;：:\s]+$/g, '')
+        .trim();
+    return stripOuterUnmatchedBrackets(cleaned).trim().slice(0, 40);
+}
+
+function cleanRoadToken(raw: string): string {
+    return (raw || '')
+        .trim()
+        .replace(/^(?:沿着|沿|顺着|贴着|走|经由|经过|并|再|然后|以及|和|与|及)/g, '')
+        .replace(/^[“"'「『（(]+|[”"'」』）)，,。；;：:\s]+$/g, '')
+        .trim()
+        .slice(0, 40);
+}
+
+function dedupeStrings(items: string[], maxLen: number): string[] {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const item of items) {
+        const clean = item.trim();
+        if (!clean || seen.has(clean)) continue;
+        seen.add(clean);
+        out.push(clean);
+        if (out.length >= maxLen) break;
+    }
+    return out;
+}
+
+function parseFiniteInRange(val: unknown, min: number, max: number): number | null {
+    if (val === null || val === undefined || val === '') return null;
+    const n = typeof val === 'number' ? val : Number(val);
+    if (!Number.isFinite(n)) return null;
+    if (n < min || n > max) return null;
+    return Number(n.toFixed(1));
+}
+
+function hasForbiddenKeysDeep(obj: unknown, prefix = '', found: Set<string> = new Set()): Set<string> {
+    if (!obj || typeof obj !== 'object') return found;
+    if (Array.isArray(obj)) {
+        obj.forEach((item, idx) => hasForbiddenKeysDeep(item, `${prefix}[${idx}]`, found));
+        return found;
+    }
+    for (const [key, val] of Object.entries(obj as Record<string, unknown>)) {
+        const lower = key.toLowerCase();
+        const path = prefix ? `${prefix}.${key}` : key;
+        if (FORBIDDEN_KEYS_LOWER.has(lower)) {
+            found.add(path);
+            continue;
+        }
+        if (val && typeof val === 'object') {
+            hasForbiddenKeysDeep(val, path, found);
+        }
+    }
+    return found;
+}
+
+/**
+ * 严格白名单清洗 LLM 返回 JSON，强制检测并剥离任何经纬度/坐标/臆造指标字段
+ */
+export function sanitizeLlmIntent(rawObj: unknown): {
+    intent: ParsedRouteIntent;
+    strippedForbiddenFields: string[];
+    hasAnySignal: boolean;
+} {
+    if (!rawObj || typeof rawObj !== 'object' || Array.isArray(rawObj)) {
+        throw new Error('LLM 返回结果不是合法 JSON 对象');
+    }
+
+    const forbidden = Array.from(hasForbiddenKeysDeep(rawObj));
+    const src = rawObj as Record<string, unknown>;
+    const intent = createEmptyIntent();
+
+    if (typeof src.dockName === 'string' && src.dockName.trim()) {
+        const cleanedDock = cleanPlaceToken(src.dockName);
+        intent.dockName = cleanedDock && !isPlaceholderPlaceName(cleanedDock) ? cleanedDock : null;
+    }
+
+    if (Array.isArray(src.targetNames)) {
+        intent.targetNames = dedupeStrings(
+            src.targetNames
+                .filter((x): x is string => typeof x === 'string')
+                .map(x => cleanPlaceToken(x))
+                .filter(x => Boolean(x) && !isPlaceholderPlaceName(x)),
+            8,
+        );
+    }
+
+    if (typeof src.toName === 'string' && src.toName.trim()) {
+        const cleanedTo = cleanPlaceToken(src.toName);
+        intent.toName = cleanedTo && !isPlaceholderPlaceName(cleanedTo) ? cleanedTo : null;
+    }
+
+    if (Array.isArray(src.viaRoadNames)) {
+        intent.viaRoadNames = dedupeStrings(
+            src.viaRoadNames
+                .filter((x): x is string => typeof x === 'string')
+                .map(x => cleanRoadToken(x))
+                .filter(Boolean),
+            6,
+        );
+    }
+
+    if (typeof src.returnToHome === 'boolean') {
+        intent.returnToHome = src.returnToHome;
+    }
+
+    if (typeof src.avoidWarningZones === 'boolean') {
+        intent.avoidWarningZones = src.avoidWarningZones;
+    }
+
+    intent.cruiseHeight = parseFiniteInRange(src.cruiseHeight, 20, 4500);
+    if (src.heightMode === 'RELATIVE' || src.heightMode === 'ASL') {
+        intent.heightMode = src.heightMode;
+    }
+    intent.speed = parseFiniteInRange(src.speed, 1, 21);
+    intent.safetyMargin = parseFiniteInRange(src.safetyMargin, 10, 200);
+
+    if (src.actionHint === 'plan' || src.actionHint === 'clarify' || src.actionHint === 'reset') {
+        intent.actionHint = src.actionHint;
+    }
+
+    if (Array.isArray(src.missingFields)) {
+        intent.missingFields = dedupeStrings(
+            src.missingFields
+                .filter((x): x is string => typeof x === 'string' && ALLOWED_MISSING_FIELDS.has(x)),
+            6,
+        );
+    }
+
+    const hasAnySignal = Boolean(
+        intent.dockName ||
+            intent.targetNames.length > 0 ||
+            intent.toName ||
+            intent.viaRoadNames.length > 0 ||
+            intent.returnToHome !== null ||
+            intent.avoidWarningZones !== null ||
+            intent.cruiseHeight !== null ||
+            intent.heightMode !== null ||
+            intent.speed !== null ||
+            intent.safetyMargin !== null ||
+            intent.actionHint === 'reset',
+    );
+
+    return {
+        intent,
+        strippedForbiddenFields: forbidden,
+        hasAnySignal,
+    };
+}
+
+/**
+ * 确定性规则兜底解析（零外网依赖，LLM 超时/不可用/输出非法 JSON 时启用）
+ */
+export function parseRouteIntentByRules(message: string): ParsedRouteIntent {
+    const text = (message || '').trim();
+    const intent = createEmptyIntent();
+    if (!text) return intent;
+
+    // 0. 重置意图
+    if (/^(?:清空|重置|重新规划|重新开始|清除航线)(?:吧|一下|所有|全部)?[。！!]*$/.test(text)) {
+        intent.actionHint = 'reset';
+        return intent;
+    }
+
+    // 1. 返航 / 闭环模式
+    if (/(?:不返航|单程|单向|不用返航|不用返回|不回去|不闭环|无需返航)/.test(text)) {
+        intent.returnToHome = false;
+    } else if (/(?:返航|闭环|往返|绕一圈|巡检一圈|回到?机巢|回到?起飞点|回到?起点|返回)/.test(text)) {
+        intent.returnToHome = true;
+    }
+
+    // 1b. 警示区绕行意图
+    if (/(?:不避开|无需避开|允许穿过|可以穿过|不绕开|不绕过).{0,4}警示区/.test(text)) {
+        intent.avoidWarningZones = false;
+    } else if (/(?:避开|绕过|绕开|避让|躲开|不要穿|别穿|远离).{0,4}警示区/.test(text)) {
+        intent.avoidWarningZones = true;
+    }
+
+    // 2. 高度模式
+    if (/(?:海拔|ASL|绝对高度)/i.test(text)) {
+        intent.heightMode = 'ASL';
+    } else if (/(?:相对高度|相对起飞点|离地|RELATIVE)/i.test(text)) {
+        intent.heightMode = 'RELATIVE';
+    }
+
+    // 3. 安全余量（先提取，避免“安全余量30米”被误抓为飞行高度）
+    const marginMatch = text.match(/(?:安全余量|安全距离|避障距离|安全净距|净距|余量)\s*(?:设为|为|是|:|：)?\s*(\d{2,3})\s*(?:m|米)?/i);
+    if (marginMatch) {
+        intent.safetyMargin = parseFiniteInRange(marginMatch[1], 10, 200);
+    }
+
+    // 4. 巡航速度（兼容误敲的“10m、s”）
+    const speedMatch =
+        text.match(/(?:巡航速度|飞行速度|航速|飞速|速度)\s*(?:设为|为|是|:|：)?\s*(\d{1,2}(?:\.\d+)?)\s*(?:m[\/、]s|米每秒|米\/秒)?/i) ||
+        text.match(/(\d{1,2}(?:\.\d+)?)\s*(?:m[\/、]s|米每秒|米\/秒)/i);
+    if (speedMatch) {
+        intent.speed = parseFiniteInRange(speedMatch[1], 1, 21);
+    }
+
+    // 5. 飞行高度（剥离已匹配的安全余量与速度片段，防止数字串扰）
+    const heightText = text
+        .replace(/(?:安全余量|安全距离|避障距离|安全净距|净距|余量)\s*(?:设为|为|是|:|：)?\s*\d{2,3}\s*(?:m|米)?/gi, ' ')
+        .replace(/(?:巡航速度|飞行速度|航速|飞速|速度)\s*(?:设为|为|是|:|：)?\s*\d{1,2}(?:\.\d+)?\s*(?:m[\/、]s|米每秒|米\/秒)?/gi, ' ')
+        .replace(/\d{1,2}(?:\.\d+)?\s*(?:m[\/、]s|米每秒|米\/秒)/gi, ' ');
+    const heightMatch =
+        heightText.match(/(?:巡航高度|飞行高度|相对高度|绝对高度|海拔|高度|飞高|飞到高|高)\s*(?:设为|为|是|:|：)?\s*(\d{2,4})\s*(?:m|米)?/i) ||
+        heightText.match(/(\d{2,4})\s*(?:m|米)(?!\/|每秒|\/秒)/i);
+    if (heightMatch) {
+        intent.cruiseHeight = parseFiniteInRange(heightMatch[1], 20, 4500);
+    }
+
+    // 6. 沿途道路
+    const roadMatches: string[] = [];
+    const roadClauseRe = /(?:沿着|沿|顺着|贴着|走)\s*([\u4e00-\u9fa5A-Za-z0-9、和与及\s]{2,40}?(?:大街|大道|主干道|快速路|高速|高架|环路|公路|路|街|巷|桥))/g;
+    let rm: RegExpExecArray | null;
+    while ((rm = roadClauseRe.exec(text)) !== null) {
+        const parts = rm[1].split(/[、,，和与及\s]+/).map(cleanRoadToken).filter(p => p.length >= 2 && ROAD_SUFFIX_RE.test(p));
+        roadMatches.push(...parts);
+    }
+    intent.viaRoadNames = dedupeStrings(roadMatches, 6);
+
+    // 7. 去掉参数短语和沿途道路短语后的主干，便于抽取起降机巢与巡检目标
+    const coreText = text
+        .replace(/(?:并|且|并且|然后|再|顺便)?(?:安全余量|安全距离|避障距离|安全净距|净距|余量)\s*(?:设为|为|是|:|：)?\s*\d{2,3}\s*(?:m|米)?/gi, ' ')
+        .replace(/(?:并|且|并且|然后|再|顺便)?(?:巡航速度|飞行速度|航速|飞速|速度)\s*(?:设为|为|是|:|：)?\s*\d{1,2}(?:\.\d+)?\s*(?:m[\/、]s|米每秒|米\/秒)?/gi, ' ')
+        .replace(/\d{1,2}(?:\.\d+)?\s*(?:m[\/、]s|米每秒|米\/秒)/gi, ' ')
+        .replace(/(?:并|且|并且|然后|再|顺便)?(?:巡航高度|飞行高度|相对高度|绝对高度|海拔|高度|飞高)\s*(?:设为|为|是|:|：)?\s*\d{2,4}\s*(?:m|米)?/gi, ' ')
+        .replace(/\d{2,4}\s*(?:m|米)(?!\/|每秒|\/秒)/gi, ' ')
+        .replace(/(?:并|且|并且|然后|再|顺便)?(?:沿着|沿|顺着|贴着)\s*[\u4e00-\u9fa5A-Za-z0-9、和与及]{2,30}?(?:大街|大道|主干道|快速路|高速|高架|环路|公路|路|街|巷|桥)/g, ' ')
+        .replace(/(?:并|且|并且|然后|最后)?(?:飞回去|飞回|返航|返回|回去|闭环|不返航|单程|往返|巡检一圈|绕一圈|回到?机巢|回到?起飞点|回到?起点)/g, ' ')
+        .replace(/[，,。；;！!]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+
+    // 7a. 抽取机巢（兼容带“从/由/在”与无“从”字的“X到Y”表达）
+    const majorRoadRe = /(?:大街|大道|主干道|快速路|高速|高架|环路|公路)$/;
+    const xToYMatch = coreText.match(
+        /(?:(?:帮我|请|麻烦)?(?:规划|生成|设计|制定|创建)(?:一条|一个|一下)?|从|由)?\s*([\u4e00-\u9fa5A-Za-z0-9·\-（）()]{2,24}?)\s*(?:机巢|机场|起飞点)?\s*(?:飞到|飞往|飞向|到|至)\s*([\u4e00-\u9fa5A-Za-z0-9·\-（）()、和与及]{2,36})/,
+    );
+    const dockMatch =
+        coreText.match(/(?:从|由|在)\s*([\u4e00-\u9fa5A-Za-z0-9·\-（）()]{2,28}?)\s*(?:机巢|机场|起飞点)?\s*(?:起飞|出发|出发去|飞往|飞向|飞到|巡检)/) ||
+        coreText.match(/机巢\s*(?:设为|选择|是|为|:|：)?\s*([\u4e00-\u9fa5A-Za-z0-9·\-（）()]{2,24})/) ||
+        (xToYMatch ? xToYMatch : null);
+    if (dockMatch) {
+        const candidate = cleanPlaceToken(dockMatch[1]);
+        if (
+            candidate &&
+            !isPlaceholderPlaceName(candidate) &&
+            !intent.viaRoadNames.includes(candidate) &&
+            !majorRoadRe.test(candidate)
+        ) {
+            intent.dockName = candidate;
+        }
+    }
+
+    // 7b. 抽取巡检目标 / 终点
+    const splitTargets = (segment: string): string[] => {
+        return segment
+            .split(/[、,，;；\s]|(?:和|与|及|再|然后|以及|经过|经由|并去|并到|再去|再到|顺便去|并巡检)/)
+            .map(s => cleanPlaceToken(s))
+            .filter(
+                s =>
+                    s.length >= 2 &&
+                    !isPlaceholderPlaceName(s) &&
+                    !intent.viaRoadNames.includes(s) &&
+                    !majorRoadRe.test(s) &&
+                    !/^(?:\d+(?:m|米|m\/s)?|相对高度|绝对高度|海拔|高度|速度|余量|默认|确认|以上|参数|机巢|巡检|目标|路线|航线|方案|任务|起飞)$/i.test(
+                        s,
+                    ),
+            );
+    };
+
+    const collectedTargets: string[] = [];
+
+    const inspectMatch = coreText.match(/(?:巡检目标|巡检点|途径|途经|巡检|飞去|去往|去)\s*(?:为|是|:|：)?\s*([^\s].*)$/);
+    if (inspectMatch) {
+        const rawSeg = inspectMatch[1].replace(/(?:起点|机巢|高度|速度|余量|飞回|飞行|的?(?:航线|路线|任务|方案)).*$/g, '');
+        collectedTargets.push(...splitTargets(rawSeg));
+    }
+
+    const toMatch = coreText.match(/(?:终点|飞往|飞向|飞到|到达|直飞|到|至)\s*(?:为|是|:|：)?\s*([\u4e00-\u9fa5A-Za-z0-9·\-（）()、和与及\s]{2,40})/);
+    if (toMatch) {
+        const rawSeg = toMatch[1].replace(/(?:起飞|出发|高度|速度|余量|飞行|的?(?:航线|路线|任务|方案)).*$/g, '');
+        const items = splitTargets(rawSeg);
+        if (intent.returnToHome === false && items.length > 0) {
+            intent.toName = items[items.length - 1];
+            collectedTargets.push(...items.slice(0, -1));
+        } else {
+            collectedTargets.push(...items);
+        }
+    }
+
+    // 去除与机巢完全重名且出现在最前面的误提取
+    intent.targetNames = dedupeStrings(
+        collectedTargets.filter(name => !intent.dockName || name !== intent.dockName),
+        8,
+    );
+
+    if (intent.returnToHome === false && !intent.toName && intent.targetNames.length > 0) {
+        intent.toName = intent.targetNames.pop() || null;
+    }
+
+    return intent;
+}
+
+function mergeIntents(base: ParsedRouteIntent, override: ParsedRouteIntent): ParsedRouteIntent {
+    return {
+        dockName: override.dockName ?? base.dockName,
+        targetNames: override.targetNames.length > 0 ? override.targetNames : base.targetNames,
+        toName: override.toName ?? (override.returnToHome === true ? null : base.toName),
+        viaRoadNames: override.viaRoadNames.length > 0 ? override.viaRoadNames : base.viaRoadNames,
+        returnToHome: override.returnToHome !== null ? override.returnToHome : base.returnToHome,
+        avoidWarningZones:
+            override.avoidWarningZones !== null ? override.avoidWarningZones : base.avoidWarningZones,
+        cruiseHeight: override.cruiseHeight !== null ? override.cruiseHeight : base.cruiseHeight,
+        heightMode: override.heightMode ?? base.heightMode,
+        speed: override.speed !== null ? override.speed : base.speed,
+        safetyMargin: override.safetyMargin !== null ? override.safetyMargin : base.safetyMargin,
+        actionHint: override.actionHint,
+        missingFields: override.missingFields,
+    };
+}
+
+function formatDistance(distanceM: number): string {
+    if (!Number.isFinite(distanceM) || distanceM < 0) return '0 m';
+    if (distanceM >= 1000) return `${(distanceM / 1000).toFixed(2)} km`;
+    return `${Math.round(distanceM)} m`;
+}
+
+function formatDuration(totalSec: number): string {
+    const sec = Math.max(0, Math.round(totalSec || 0));
+    const m = Math.floor(sec / 60);
+    const s = sec % 60;
+    if (m <= 0) return `${s}秒`;
+    return s > 0 ? `${m}分${s}秒` : `${m}分钟`;
+}
+
+/**
+ * 归一化地名比对键（纯确定性：去【标签】、括号/分隔符/空白，中学校->中，学校->空）
+ */
+export function normalizePlaceKey(raw: string): string {
+    return String(raw || '')
+        .replace(/【[^】]*】/g, '')
+        .toLowerCase()
+        .replace(/[（）()\[\]{}·•\-—–_、,，.。:：;；/\\\s'"]+/g, '')
+        .replace(/中学校/g, '中')
+        .replace(/中学/g, '中')
+        .replace(/学校/g, '')
+        .trim();
+}
+
+function stripAdminPrefix(norm: string): string {
+    return norm.replace(/^(?:山西省太原市|山西省|太原市|太原)/, '');
+}
+
+function isOrderedSubsequence(needle: string, haystack: string): boolean {
+    let i = 0;
+    for (let j = 0; j < haystack.length && i < needle.length; j++) {
+        if (needle[i] === haystack[j]) i++;
+    }
+    return i === needle.length;
+}
+
+/**
+ * 轻量归一化模糊兜底匹配（仅在严格 ILIKE 返回 0 条时调用；绝不编造坐标，只筛选真实 DB 行）
+ */
+export function fuzzyMatchPlaces<T extends { name: string; aliases?: string[] }>(query: string, allRows: T[]): T[] {
+    const normQ = normalizePlaceKey(query);
+    if (!normQ || normQ.length < 2) return [];
+    const strippedQ = stripAdminPrefix(normQ);
+
+    const scored: Array<{ row: T; score: number; lenDiff: number }> = [];
+
+    for (const row of allRows) {
+        const texts = [String(row.name || '')];
+        if (Array.isArray(row.aliases)) {
+            for (const a of row.aliases) {
+                if (typeof a === 'string' && a.trim()) texts.push(a);
+            }
+        }
+
+        let bestScore = 0;
+        let bestDiff = Infinity;
+
+        for (const t of texts) {
+            const normC = normalizePlaceKey(t);
+            if (!normC) continue;
+            const strippedC = stripAdminPrefix(normC);
+            const diff = Math.abs(normC.length - normQ.length);
+
+            let score = 0;
+            if (normC === normQ) {
+                score = 100;
+            } else if (strippedQ.length >= 2 && strippedC === strippedQ) {
+                score = 92;
+            } else if (normC.includes(normQ)) {
+                score = 84;
+            } else if (strippedQ.length >= 2 && strippedC.includes(strippedQ)) {
+                score = 80;
+            } else if (
+                strippedC.length >= 2 &&
+                normC.length >= 3 &&
+                normQ.includes(normC) &&
+                normC.length / normQ.length >= 0.55
+            ) {
+                score = 74;
+            } else if (
+                strippedC.length >= 2 &&
+                strippedQ.includes(strippedC) &&
+                strippedC.length / strippedQ.length >= 0.55
+            ) {
+                score = 70;
+            } else if (
+                strippedC.length >= 2 &&
+                normQ.length >= 2 &&
+                isOrderedSubsequence(normQ, normC) &&
+                (normQ.length >= 4 || normQ.length / normC.length >= 0.45)
+            ) {
+                score = 62;
+            } else if (
+                strippedC.length >= 2 &&
+                strippedQ.length >= 2 &&
+                isOrderedSubsequence(strippedQ, strippedC) &&
+                (strippedQ.length >= 4 || strippedQ.length / strippedC.length >= 0.45)
+            ) {
+                score = 58;
+            }
+
+            if (score > bestScore || (score === bestScore && score > 0 && diff < bestDiff)) {
+                bestScore = score;
+                bestDiff = diff;
+            }
+        }
+
+        if (bestScore > 0) {
+            scored.push({ row, score: bestScore, lenDiff: bestDiff });
+        }
+    }
+
+    if (scored.length === 0) return [];
+    scored.sort((a, b) => b.score - a.score || a.lenDiff - b.lenDiff);
+
+    const topScore = scored[0].score;
+    // 归一化完全相等 / 去前缀完全相等时，只保留最高精确档，避免无关包含项干扰
+    if (topScore >= 92) {
+        return scored.filter(s => s.score >= 92).map(s => s.row);
+    }
+    // 包含匹配或高分档命中时，不混入低分弱子序列
+    if (topScore >= 70) {
+        return scored.filter(s => s.score >= topScore - 4 && s.score >= 70).map(s => s.row);
+    }
+    return scored.filter(s => s.score >= topScore).slice(0, 8).map(s => s.row);
+}
+
+function getPlaceDedupeRank(row: { type?: string; source?: string; aliases?: any[]; id?: any }): [number, number, number, number] {
+    const typeRank = row.type === 'takeoff' ? 0 : 1;
+    const src = String(row.source || '').toLowerCase();
+    const sourceRank = src === 'simulated' || src === 'manual' ? 0 : src === 'tianditu' ? 1 : 2;
+    const aliasCount = Array.isArray(row.aliases) ? row.aliases.length : 0;
+    const idNum = Number(row.id);
+    const safeId = Number.isFinite(idNum) ? idNum : Number.MAX_SAFE_INTEGER;
+    return [typeRank, sourceRank, -aliasCount, safeId];
+}
+
+function comparePlaceRank(a: [number, number, number, number], b: [number, number, number, number]): number {
+    for (let i = 0; i < a.length; i++) {
+        if (a[i] !== b[i]) return a[i] - b[i];
+    }
+    return 0;
+}
+
+/**
+ * 同名近距候选去重（如两个同名且相距 < 800m 的 POI 记录合并为优先级最高的一条）
+ */
+export function dedupeNearbySameNamePlaces<
+    T extends { id?: any; name: string; type?: string; source?: string; aliases?: any[]; lon: number; lat: number },
+>(rows: T[], maxDistM = 800): T[] {
+    if (!Array.isArray(rows) || rows.length <= 1) return Array.isArray(rows) ? rows.slice() : [];
+
+    const groups = new Map<string, T[]>();
+    for (const row of rows) {
+        const key = normalizePlaceKey(row.name) || String(row.name || '').trim().toLowerCase();
+        const list = groups.get(key) || [];
+        list.push(row);
+        groups.set(key, list);
+    }
+
+    const keptSet = new Set<T>();
+    for (const list of groups.values()) {
+        if (list.length <= 1) {
+            keptSet.add(list[0]);
+            continue;
+        }
+        const sorted = list.slice().sort((a, b) => comparePlaceRank(getPlaceDedupeRank(a), getPlaceDedupeRank(b)));
+        const accepted: T[] = [];
+        for (const cand of sorted) {
+            const tooClose = accepted.some(
+                prev =>
+                    haversineDistanceM(
+                        { lon: Number(prev.lon), lat: Number(prev.lat) },
+                        { lon: Number(cand.lon), lat: Number(cand.lat) },
+                    ) < maxDistM,
+            );
+            if (!tooClose) {
+                accepted.push(cand);
+                keptSet.add(cand);
+            }
+        }
+    }
+
+    return rows.filter(r => keptSet.has(r));
+}
+
+function extractAddressFromAliases(aliases: any): string | undefined {
+    if (!Array.isArray(aliases)) return undefined;
+    const hit = aliases.find(
+        (a: any) => typeof a === 'string' && /[市区街路县]/.test(a) && a.trim().length >= 4,
+    );
+    return hit ? String(hit).trim() : undefined;
+}
+
+@Injectable()
+export class RouteChatService {
+    private readonly logger = new Logger(RouteChatService.name);
+
+    constructor(private readonly routePlannerService: RoutePlannerService) {}
+
+    /**
+     * 解析当前指令意图：优先使用项目既有 useAgentLlm，失败/超时/非法 JSON 自动降级为确定性规则解析
+     */
+    private async extractIntent(
+        message: string,
+        history: Array<{ role: 'user' | 'assistant'; content: string }>,
+        context?: RouteChatContextDto,
+    ): Promise<{
+        intent: ParsedRouteIntent;
+        intentSource: IntentSource;
+        strippedForbiddenFields: string[];
+    }> {
+        const ruleIntent = parseRouteIntentByRules(message);
+        const disableLlm = String(process.env.ROUTE_CHAT_DISABLE_LLM || '').toLowerCase() === 'true';
+
+        let currentIntent = ruleIntent;
+        let intentSource: IntentSource = 'rule-fallback';
+        let strippedForbiddenFields: string[] = [];
+
+        if (!disableLlm) {
+            try {
+                const llm = useAgentLlm('航线对话意图解析');
+                const recentHistory = history
+                    .slice(-6)
+                    .map(h => `${h.role === 'user' ? '用户' : '助手'}: ${h.content.slice(0, 300)}`)
+                    .join('\n');
+
+                const rawDockName = context?.dock?.name?.trim() || '';
+                const dockIsPlaceholder = Boolean(context?.dock) && isPlaceholderPlaceName(rawDockName);
+                const realViaNames = (context?.viaPoints || [])
+                    .map(p => p.name?.trim())
+                    .filter((n): n is string => Boolean(n) && !isPlaceholderPlaceName(n));
+
+                const safeContextSummary = {
+                    hasDock: Boolean(context?.dock),
+                    dockName: context?.dock && !dockIsPlaceholder ? rawDockName : null,
+                    ...(dockIsPlaceholder
+                        ? { dockNote: '(用户已在地图选定坐标，勿将此当作地名输出到 dockName)' }
+                        : {}),
+                    viaPointCount: context?.viaPoints?.length || 0,
+                    viaPointNames: realViaNames,
+                    viaRoads: context?.viaRoads || [],
+                    returnToHome: context?.returnToHome ?? null,
+                    avoidWarningZones: context?.avoidWarningZones ?? null,
+                    cruiseHeight: context?.cruiseHeight ?? null,
+                    heightMode: context?.heightMode ?? null,
+                    speed: context?.speed ?? null,
+                    safetyMargin: context?.safetyMargin ?? null,
+                };
+
+                const userPrompt = [
+                    `当前表单上下文（不含坐标）：${JSON.stringify(safeContextSummary)}`,
+                    recentHistory ? `近期对话：\n${recentHistory}` : '',
+                    `用户最新指令：${message}`,
+                    '请仅输出严格白名单 JSON：',
+                ]
+                    .filter(Boolean)
+                    .join('\n');
+
+                const rawText = await llm.callModelApi(LLM_SYSTEM_PROMPT, userPrompt, {
+                    temperature: 0.05,
+                    timeoutMs: 12000,
+                });
+
+                const cleaned = llm.cleanJsonOutput(rawText);
+                const parsedRaw = JSON.parse(cleaned);
+                const sanitized = sanitizeLlmIntent(parsedRaw);
+
+                if (sanitized.strippedForbiddenFields.length > 0) {
+                    strippedForbiddenFields = sanitized.strippedForbiddenFields;
+                    this.logger.warn(
+                        `🛡️ [RouteChat] 已拦截并剥离 LLM 越界字段: ${sanitized.strippedForbiddenFields.join(', ')}`,
+                    );
+                }
+
+                // 若 LLM 返回了完全空对象但规则能解析出有效意图，回退使用规则解析
+                const ruleHasSignal = Boolean(
+                    ruleIntent.dockName ||
+                        ruleIntent.targetNames.length > 0 ||
+                        ruleIntent.toName ||
+                        ruleIntent.viaRoadNames.length > 0 ||
+                        ruleIntent.returnToHome !== null ||
+                        ruleIntent.avoidWarningZones !== null ||
+                        ruleIntent.cruiseHeight !== null ||
+                        ruleIntent.speed !== null ||
+                        ruleIntent.safetyMargin !== null ||
+                        ruleIntent.actionHint === 'reset',
+                );
+
+                if (sanitized.hasAnySignal || !ruleHasSignal) {
+                    currentIntent = sanitized.intent;
+                    intentSource = 'llm';
+                } else {
+                    this.logger.warn('⚠️ [RouteChat] LLM 返回空意图，回退到规则解析');
+                }
+            } catch (err: any) {
+                this.logger.warn(`⚠️ [RouteChat] LLM 意图解析失败，已降级为规则兜底: ${err?.message || err}`);
+                currentIntent = ruleIntent;
+                intentSource = 'rule-fallback';
+            }
+        }
+
+        // 若本句不是 reset，历史 user 消息规则结果仅用于补齐缺失标量槽位（禁止把历史正则切歪的 toName/targetNames/viaRoadNames 合并覆盖到当前意图）
+        if (currentIntent.actionHint !== 'reset' && history.length > 0) {
+            let histMerged = createEmptyIntent();
+            for (const item of history.slice(-6)) {
+                if (item.role !== 'user') continue;
+                const hi = parseRouteIntentByRules(item.content);
+                if (hi.actionHint === 'reset') {
+                    histMerged = createEmptyIntent();
+                    continue;
+                }
+                histMerged = mergeIntents(histMerged, hi);
+            }
+            currentIntent = {
+                ...currentIntent,
+                dockName: currentIntent.dockName ?? histMerged.dockName,
+                returnToHome:
+                    currentIntent.returnToHome !== null ? currentIntent.returnToHome : histMerged.returnToHome,
+                avoidWarningZones:
+                    currentIntent.avoidWarningZones !== null
+                        ? currentIntent.avoidWarningZones
+                        : histMerged.avoidWarningZones,
+                cruiseHeight:
+                    currentIntent.cruiseHeight !== null ? currentIntent.cruiseHeight : histMerged.cruiseHeight,
+                heightMode: currentIntent.heightMode ?? histMerged.heightMode,
+                speed: currentIntent.speed !== null ? currentIntent.speed : histMerged.speed,
+                safetyMargin:
+                    currentIntent.safetyMargin !== null ? currentIntent.safetyMargin : histMerged.safetyMargin,
+            };
+        }
+
+        // 若用户最新消息明确说出「最后去/终点是 X」，且当前为非闭环模式但 LLM 未填写 toName，则直接设为 toName（覆盖页面默认终点）
+        if (currentIntent.actionHint !== 'reset' && !currentIntent.toName) {
+            const finalToMatch = message.match(
+                /(?:最后去|最后到|终点是|终点设为|终点为)\s*([\u4e00-\u9fa5A-Za-z0-9·\-（）()]{2,24})/,
+            );
+            const isOpenLoop = currentIntent.returnToHome === false || (currentIntent.returnToHome === null && context?.returnToHome === false);
+            if (finalToMatch && isOpenLoop) {
+                const explicitTo = cleanPlaceToken(finalToMatch[1]);
+                if (explicitTo && !isPlaceholderPlaceName(explicitTo)) {
+                    currentIntent.toName = explicitTo;
+                    currentIntent.targetNames = currentIntent.targetNames.filter(n => n !== explicitTo);
+                }
+            }
+        }
+
+        return {
+            intent: currentIntent,
+            intentSource,
+            strippedForbiddenFields,
+        };
+    }
+
+    /**
+     * 解析单个地名（校验 confirmPlaceSelections 并查询 PostGIS places，严禁信任前端坐标）
+     */
+    private async resolveSinglePlace(
+        role: 'dock' | 'target' | 'to',
+        query: string,
+        confirmSelections: ConfirmPlaceSelectionDto[],
+    ): Promise<
+        | { status: 'resolved'; place: PlaceCandidate }
+        | { status: 'ambiguous'; ambiguity: ChatAmbiguity }
+        | { status: 'not_found'; query: string }
+    > {
+        const cleanQuery = query.trim();
+
+        const toCandidate = (r: any): PlaceCandidate => {
+            const candidate: PlaceCandidate = {
+                id: String(r.id),
+                name: String(r.name),
+                type: String(r.type || 'poi'),
+                lon: Number(r.lon),
+                lat: Number(r.lat),
+            };
+            if (r.source) candidate.source = String(r.source);
+            const address = extractAddressFromAliases(r.aliases);
+            if (address) candidate.address = address;
+            return candidate;
+        };
+
+        const confirmed = confirmSelections.find(
+            s => s.role === role && (s.query === cleanQuery || s.query.trim() === cleanQuery),
+        );
+
+        let rows = await this.routePlannerService.searchPlaces(cleanQuery, undefined, 20);
+
+        // 若带“机巢/机场/起飞点”后缀查不到，剥离后缀兜底重试
+        if (rows.length === 0) {
+            const stripped = cleanQuery.replace(/(?:机巢|机场|起飞点)$/, '').trim();
+            if (stripped && stripped.length >= 2 && stripped !== cleanQuery) {
+                rows = await this.routePlannerService.searchPlaces(stripped, undefined, 20);
+            }
+        }
+
+        // 1. 优先在去重前的原始 rows 上校验 confirmPlaceSelections（避免刚缓存或高优先级近距记录被吞掉）
+        let cachedAllRows: any[] | null = null;
+        if (confirmed) {
+            let hit = rows.find((r: any) => String(r.id) === String(confirmed.placeId));
+            if (!hit) {
+                // #50：用户点选天地图刚缓存进 places 的新记录，其 name 可能与原始 query 不完全包含，兜底全库按 id 查找（仍以 DB 真实坐标为准）
+                cachedAllRows = await this.routePlannerService.searchPlaces(undefined, undefined, 200);
+                hit = cachedAllRows.find((r: any) => String(r.id) === String(confirmed.placeId));
+            }
+            if (hit) {
+                return { status: 'resolved', place: toCandidate(hit) };
+            }
+        }
+
+        // 严格 ILIKE 仍查不到时，拉取全量地点库（~109 条，毫秒级）做归一化模糊兜底
+        let fromFuzzyFallback = false;
+        if (rows.length === 0) {
+            const allRows = cachedAllRows ?? (await this.routePlannerService.searchPlaces(undefined, undefined, 200));
+            rows = fuzzyMatchPlaces(cleanQuery, allRows);
+            fromFuzzyFallback = rows.length > 0;
+        }
+
+        if (rows.length === 0) {
+            return { status: 'not_found', query: cleanQuery };
+        }
+
+        // 同名近距（< 800m）候选去重
+        rows = dedupeNearbySameNamePlaces(rows, 800);
+
+        // 2. 精确匹配（name 或 aliases 完全相等，不含归一化模糊兜底结果）
+        if (!fromFuzzyFallback) {
+            const exactHits = rows.filter((r: any) => {
+                if (String(r.name).trim() === cleanQuery) return true;
+                if (Array.isArray(r.aliases)) {
+                    return r.aliases.some((a: any) => String(a).trim() === cleanQuery);
+                }
+                return false;
+            });
+
+            if (exactHits.length === 1) {
+                return { status: 'resolved', place: toCandidate(exactHits[0]) };
+            }
+            if (exactHits.length > 1) {
+                return {
+                    status: 'ambiguous',
+                    ambiguity: {
+                        role,
+                        query: cleanQuery,
+                        candidates: exactHits.slice(0, 8).map(toCandidate),
+                    },
+                };
+            }
+        }
+
+        // 3. 模糊命中判断（单候选直接 resolved，多候选走消歧）
+        if (rows.length === 1) {
+            return { status: 'resolved', place: toCandidate(rows[0]) };
+        }
+
+        return {
+            status: 'ambiguous',
+            ambiguity: {
+                role,
+                query: cleanQuery,
+                candidates: rows.slice(0, 8).map(toCandidate),
+            },
+        };
+    }
+
+    private async fetchSuggestionsByType(type?: string, limit = 4): Promise<string[]> {
+        try {
+            const rows = await this.routePlannerService.searchPlaces(undefined, type, limit);
+            return rows.map((r: any) => String(r.name)).slice(0, limit);
+        } catch {
+            return [];
+        }
+    }
+
+    private buildPlannedReply(params: {
+        isClosedLoop: boolean;
+        dockName: string;
+        targetNames: string[];
+        toName?: string | null;
+        viaRoads: string[];
+        cruiseHeight: number;
+        heightMode: 'RELATIVE' | 'ASL';
+        speed: number;
+        routeResult: any;
+        warnings: string[];
+    }): string {
+        const report = params.routeResult?.validationReport;
+        const totalDistanceM = Number(report?.totalDistanceM ?? 0);
+        const estimatedTimeSec = Number(report?.estimatedTimeSec ?? 0);
+        const waypointCount = Number(report?.waypointCount ?? params.routeResult?.waypoints?.length ?? 0);
+        const passed = Boolean(report?.passed);
+        const isSimulated = Boolean(report?.isSimulated);
+
+        const heightText =
+            params.heightMode === 'ASL' ? `${params.cruiseHeight}m ASL` : `相对起飞点 ${params.cruiseHeight}m`;
+        const targetText = params.isClosedLoop
+            ? params.targetNames.join(' → ')
+            : [...params.targetNames, params.toName].filter(Boolean).join(' → ');
+        const roadText = params.viaRoads.length > 0 ? `，优先沿 ${params.viaRoads.join('、')}` : '';
+
+        const lines = [
+            `已完成${params.isClosedLoop ? '机巢闭环' : '单程'}航线规划：${params.dockName} → ${targetText}${params.isClosedLoop ? ` → ${params.dockName}` : ''}${roadText}。`,
+            `飞行参数：${heightText}，巡航速度 ${params.speed}m/s。`,
+            `规划结果：总里程 ${formatDistance(totalDistanceM)}，预计耗时 ${formatDuration(estimatedTimeSec)}，航点数 ${waypointCount} 个。`,
+            `合规校验：${passed ? '已通过' : '存在阻断项'}${isSimulated ? '（含模拟禁飞区/障碍物数据，仅供离线演示，不可用于真机起飞）' : ''}。`,
+        ];
+
+        if (params.warnings.length > 0) {
+            lines.push(`备注：${params.warnings.join('；')}。`);
+        }
+        return lines.join('\n');
+    }
+
+    async chat(dto: RouteChatDto): Promise<RouteChatResponse> {
+        const message = (dto.message || '').trim();
+        const history = dto.history || [];
+        const context = dto.context;
+        const confirmSelections = dto.confirmPlaceSelections || [];
+
+        const { intent, intentSource, strippedForbiddenFields } = await this.extractIntent(
+            message,
+            history,
+            context,
+        );
+
+        const resolvedPlaces: ResolvedPlaces = {
+            dock: null,
+            targets: [],
+            to: null,
+            viaRoads: [],
+        };
+        const warnings: string[] = [];
+
+        // 0. 重置指令
+        if (intent.actionHint === 'reset') {
+            return {
+                status: 'need_info',
+                action: 'reset',
+                reply: '已清空当前规划意图。请告诉我机巢位置、巡检目标点，以及期望的飞行高度和速度。',
+                intentSource,
+                parsedIntent: intent,
+                questions: [
+                    {
+                        field: 'reset',
+                        label: '重新规划',
+                        prompt: '可直接输入示例指令开始规划',
+                        suggestions: ['从迎泽公园起飞巡检太原站，高度120m，速度10m/s'],
+                    },
+                ],
+                ambiguities: [],
+                resolvedPlaces,
+                warnings,
+                strippedForbiddenFields: strippedForbiddenFields.length ? strippedForbiddenFields : undefined,
+            };
+        }
+
+        // 1. 先解析地名与道路名（查 PostGIS）
+        const ambiguities: ChatAmbiguity[] = [];
+        const notFoundPlaces: string[] = [];
+        const notFoundEntries: UnmatchedPlaceEntry[] = [];
+        const addNotFound = (role: 'dock' | 'target' | 'to', query: string) => {
+            if (!notFoundPlaces.includes(query)) notFoundPlaces.push(query);
+            if (!notFoundEntries.some(e => e.role === role && e.query === query)) {
+                notFoundEntries.push({ role, query });
+            }
+        };
+        let dbError: string | null = null;
+
+        try {
+            // 1a. 机巢（已带坐标且为占位名/与上下文同名时直接复用，绝不查库）
+            const requestedDockName =
+                intent.dockName && !isPlaceholderPlaceName(intent.dockName) ? intent.dockName.trim() : null;
+            const ctxDockName = context?.dock?.name?.trim() || '';
+            const reuseContextDock =
+                Boolean(context?.dock) &&
+                (!requestedDockName || (ctxDockName && !isPlaceholderPlaceName(ctxDockName) && requestedDockName === ctxDockName));
+
+            if (reuseContextDock && context?.dock) {
+                resolvedPlaces.dock = {
+                    id: 'context-dock',
+                    name: !isPlaceholderPlaceName(ctxDockName) ? ctxDockName : '地图选定机巢',
+                    type: 'takeoff',
+                    lon: Number(context.dock.lon),
+                    lat: Number(context.dock.lat),
+                };
+            } else if (requestedDockName) {
+                const res = await this.resolveSinglePlace('dock', requestedDockName, confirmSelections);
+                if (res.status === 'resolved') {
+                    resolvedPlaces.dock = res.place;
+                } else if (res.status === 'ambiguous') {
+                    ambiguities.push(res.ambiguity);
+                } else {
+                    addNotFound('dock', res.query);
+                }
+            }
+
+            // 1b. 巡检目标点（过滤占位名；同名已带坐标时复用上下文）
+            const requestedTargets = intent.targetNames
+                .map(n => n.trim())
+                .filter(n => Boolean(n) && !isPlaceholderPlaceName(n));
+
+            if (requestedTargets.length > 0) {
+                for (const name of requestedTargets) {
+                    const ctxMatchIdx = (context?.viaPoints || []).findIndex(
+                        p => p.name && !isPlaceholderPlaceName(p.name) && p.name.trim() === name,
+                    );
+                    if (ctxMatchIdx >= 0 && context?.viaPoints) {
+                        const cp = context.viaPoints[ctxMatchIdx];
+                        if (!resolvedPlaces.targets.some(t => t.id === `context-target-${ctxMatchIdx}`)) {
+                            resolvedPlaces.targets.push({
+                                id: `context-target-${ctxMatchIdx}`,
+                                name: cp.name!.trim(),
+                                type: 'poi',
+                                lon: Number(cp.lon),
+                                lat: Number(cp.lat),
+                            });
+                        }
+                        continue;
+                    }
+
+                    const res = await this.resolveSinglePlace('target', name, confirmSelections);
+                    if (res.status === 'resolved') {
+                        if (!resolvedPlaces.targets.some(t => t.id === res.place.id)) {
+                            resolvedPlaces.targets.push(res.place);
+                        }
+                    } else if (res.status === 'ambiguous') {
+                        ambiguities.push(res.ambiguity);
+                    } else {
+                        addNotFound('target', res.query);
+                    }
+                }
+            } else if (context?.viaPoints && context.viaPoints.length > 0) {
+                resolvedPlaces.targets = context.viaPoints.map((p, idx) => ({
+                    id: `context-target-${idx}`,
+                    name: p.name && !isPlaceholderPlaceName(p.name) ? p.name.trim() : `巡检点${idx + 1}`,
+                    type: 'poi',
+                    lon: Number(p.lon),
+                    lat: Number(p.lat),
+                }));
+            }
+
+            // 1c. 单程终点（过滤占位名；同名已带坐标时复用上下文）
+            const requestedToName =
+                intent.toName && !isPlaceholderPlaceName(intent.toName) ? intent.toName.trim() : null;
+            const ctxToName = context?.to?.name?.trim() || '';
+            const reuseContextTo =
+                Boolean(context?.to) &&
+                intent.returnToHome === false &&
+                (!requestedToName || (ctxToName && !isPlaceholderPlaceName(ctxToName) && requestedToName === ctxToName));
+
+            if (reuseContextTo && context?.to) {
+                resolvedPlaces.to = {
+                    id: 'context-to',
+                    name: !isPlaceholderPlaceName(ctxToName) ? ctxToName : '地图选定终点',
+                    type: 'poi',
+                    lon: Number(context.to.lon),
+                    lat: Number(context.to.lat),
+                };
+            } else if (requestedToName) {
+                const res = await this.resolveSinglePlace('to', requestedToName, confirmSelections);
+                if (res.status === 'resolved') {
+                    resolvedPlaces.to = res.place;
+                } else if (res.status === 'ambiguous') {
+                    ambiguities.push(res.ambiguity);
+                } else {
+                    addNotFound('to', res.query);
+                }
+            }
+
+            // 1d. 沿途道路校验
+            const roadCandidates =
+                intent.viaRoadNames.length > 0 ? intent.viaRoadNames : context?.viaRoads || [];
+            if (roadCandidates.length > 0) {
+                const matchedRoads: string[] = [];
+                for (const road of roadCandidates) {
+                    const rows = await this.routePlannerService.searchRoads(road, 3);
+                    if (rows.length > 0 && rows[0]?.name) {
+                        matchedRoads.push(String(rows[0].name));
+                    } else {
+                        warnings.push(`路网库未匹配到「${road}」，已按常规避障规划`);
+                    }
+                }
+                resolvedPlaces.viaRoads = dedupeStrings(matchedRoads, 6);
+            }
+        } catch (err: any) {
+            if (err instanceof ServiceUnavailableException) {
+                dbError = err.message;
+            } else {
+                dbError = `空间地点检索失败：${err?.message || err}`;
+            }
+        }
+
+        if (dbError) {
+            return {
+                status: 'error',
+                errorCode: 'GEO_DB_UNAVAILABLE',
+                reply: dbError,
+                intentSource,
+                parsedIntent: intent,
+                questions: [],
+                ambiguities: [],
+                resolvedPlaces,
+                warnings,
+                strippedForbiddenFields: strippedForbiddenFields.length ? strippedForbiddenFields : undefined,
+            };
+        }
+
+        // 2. 存在多候选歧义 -> 优先请用户点选消歧
+        if (ambiguities.length > 0) {
+            const labels = ambiguities.map(a => `「${a.query}」（${a.candidates.length}个候选）`).join('、');
+            return {
+                status: 'need_disambiguation',
+                reply: `检测到以下地点有多个匹配项：${labels}。请点击候选位置确认具体坐标。`,
+                intentSource,
+                parsedIntent: intent,
+                questions: [],
+                ambiguities,
+                resolvedPlaces,
+                warnings,
+                strippedForbiddenFields: strippedForbiddenFields.length ? strippedForbiddenFields : undefined,
+            };
+        }
+
+        // 3. 计算是否机巢闭环（默认 true 适配机场/机巢业务）
+        let isClosedLoop = true;
+        if (intent.returnToHome === false) {
+            isClosedLoop = false;
+        } else if (intent.returnToHome === true) {
+            isClosedLoop = true;
+        } else if (resolvedPlaces.to && resolvedPlaces.dock) {
+            isClosedLoop = haversineDistanceM(resolvedPlaces.dock, resolvedPlaces.to) < 5;
+        } else if (context?.returnToHome === false && context?.to) {
+            isClosedLoop = false;
+        }
+
+        // 3b. 对 targets 自身做相邻 < 5m 去重；非闭环时剔除 targets 中与 to 距离 < 5m 或相同非 context- id 的重复点
+        if (resolvedPlaces.targets.length > 1) {
+            const dedupedTargets: PlaceCandidate[] = [];
+            for (const pt of resolvedPlaces.targets) {
+                const prev = dedupedTargets[dedupedTargets.length - 1];
+                if (prev && haversineDistanceM(prev, pt) < 5) continue;
+                dedupedTargets.push(pt);
+            }
+            resolvedPlaces.targets = dedupedTargets;
+        }
+        if (!isClosedLoop && resolvedPlaces.to) {
+            const toPt = resolvedPlaces.to;
+            const toIsRealId = Boolean(toPt.id) && !String(toPt.id).startsWith('context-');
+            resolvedPlaces.targets = resolvedPlaces.targets.filter(t => {
+                if (toIsRealId && t.id && !String(t.id).startsWith('context-') && String(t.id) === String(toPt.id)) {
+                    return false;
+                }
+                return haversineDistanceM(t, toPt) >= 5;
+            });
+        }
+
+        // 4. 缺失参数 / 未找到地名追问
+        const questions: ChatQuestion[] = [];
+
+        if (notFoundPlaces.length > 0) {
+            const samples = await this.fetchSuggestionsByType(undefined, 4);
+            questions.push({
+                field: 'place_not_found',
+                label: '地点未找到',
+                prompt: `地点库中未找到：${notFoundPlaces.join('、')}，请换用具体地标名称或从地图点选`,
+                suggestions: samples,
+            });
+        }
+
+        if (!resolvedPlaces.dock && !intent.dockName) {
+            const dockSuggestions = await this.fetchSuggestionsByType('takeoff', 3);
+            questions.push({
+                field: 'dock',
+                label: '起降机巢',
+                prompt: '请指定起降机巢位置',
+                suggestions: dockSuggestions.length > 0 ? dockSuggestions : ['迎泽公园南门广场'],
+            });
+        }
+
+        const hasTargetOrTo = isClosedLoop
+            ? resolvedPlaces.targets.length > 0
+            : Boolean(resolvedPlaces.to || resolvedPlaces.targets.length > 0);
+        const hasUnresolvedTargetName = isClosedLoop
+            ? intent.targetNames.length > 0
+            : Boolean(intent.toName || intent.targetNames.length > 0);
+
+        if (!hasTargetOrTo && !hasUnresolvedTargetName) {
+            const poiSuggestions = await this.fetchSuggestionsByType('poi', 4);
+            questions.push({
+                field: 'target',
+                label: isClosedLoop ? '巡检目标' : '目标终点',
+                prompt: isClosedLoop ? '请补充至少 1 个巡检目标点' : '请指定飞行终点或巡检目标点',
+                suggestions: poiSuggestions.length > 0 ? poiSuggestions : ['太原站', '五一广场', '柳巷'],
+            });
+        }
+
+        const effectiveHeight = intent.cruiseHeight ?? context?.cruiseHeight ?? null;
+        const effectiveSpeed = intent.speed ?? context?.speed ?? null;
+        const effectiveHeightMode: 'RELATIVE' | 'ASL' = intent.heightMode ?? context?.heightMode ?? 'RELATIVE';
+        const effectiveSafetyMargin = intent.safetyMargin ?? context?.safetyMargin ?? 30;
+        const effectiveAvoidWarningZones = Boolean(intent.avoidWarningZones ?? context?.avoidWarningZones ?? false);
+
+        if (effectiveHeight === null) {
+            questions.push({
+                field: 'cruiseHeight',
+                label: '巡航高度',
+                prompt: '请确认巡航高度（建议相对起飞点 120m）',
+                suggestions: ['高度120m', '高度100m', '高度150m'],
+            });
+        }
+
+        if (effectiveSpeed === null) {
+            questions.push({
+                field: 'speed',
+                label: '巡航速度',
+                prompt: '请确认巡航速度（建议 10m/s）',
+                suggestions: ['速度10m/s', '速度8m/s', '速度12m/s'],
+            });
+        }
+
+        if (questions.length > 0) {
+            const replyParts = questions.map(q => q.prompt);
+            const hasDefaultParams = questions.some(q => q.field === 'cruiseHeight' || q.field === 'speed');
+            const tail =
+                hasDefaultParams && questions.every(q => q.field === 'cruiseHeight' || q.field === 'speed')
+                    ? '可直接回复“高度120m 速度10m/s”或点击下方建议一键确认。'
+                    : '';
+            return {
+                status: 'need_info',
+                reply: `${replyParts.join('；')}。${tail}`.trim(),
+                intentSource,
+                parsedIntent: intent,
+                questions,
+                ambiguities: [],
+                resolvedPlaces,
+                warnings,
+                strippedForbiddenFields: strippedForbiddenFields.length ? strippedForbiddenFields : undefined,
+                ...(notFoundEntries.length > 0 ? { unmatchedPlaces: notFoundEntries } : {}),
+            };
+        }
+
+        // 5. 参数齐全 -> 确定性规划
+        const dock = resolvedPlaces.dock!;
+        const cruiseHeight = effectiveHeight!;
+        const speed = effectiveSpeed!;
+
+        const planPayload: any = {
+            from: { lon: dock.lon, lat: dock.lat },
+            viaRoads: resolvedPlaces.viaRoads,
+            cruiseHeight,
+            heightMode: effectiveHeightMode,
+            speed,
+            safetyMargin: effectiveSafetyMargin,
+            returnToHome: isClosedLoop,
+            avoidWarningZones: effectiveAvoidWarningZones,
+        };
+
+        let viaPointsForPlan: PlaceCandidate[] = resolvedPlaces.targets;
+        let toForPlan: PlaceCandidate | null = resolvedPlaces.to;
+
+        if (isClosedLoop) {
+            planPayload.viaPoints = viaPointsForPlan.map(p => ({ lon: p.lon, lat: p.lat }));
+        } else {
+            if (!toForPlan && viaPointsForPlan.length > 0) {
+                toForPlan = viaPointsForPlan[viaPointsForPlan.length - 1];
+                viaPointsForPlan = viaPointsForPlan.slice(0, -1);
+                resolvedPlaces.to = toForPlan;
+                resolvedPlaces.targets = viaPointsForPlan;
+            }
+            if (toForPlan) {
+                planPayload.to = { lon: toForPlan.lon, lat: toForPlan.lat };
+            }
+            planPayload.viaPoints = viaPointsForPlan.map(p => ({ lon: p.lon, lat: p.lat }));
+        }
+
+        try {
+            const routeResult = await this.routePlannerService.planRoute(planPayload);
+            const reply = this.buildPlannedReply({
+                isClosedLoop: Boolean(routeResult?.returnToHome ?? isClosedLoop),
+                dockName: dock.name,
+                targetNames: viaPointsForPlan.map(p => p.name),
+                toName: toForPlan?.name || null,
+                viaRoads: resolvedPlaces.viaRoads,
+                cruiseHeight,
+                heightMode: effectiveHeightMode,
+                speed,
+                routeResult,
+                warnings,
+            });
+
+            return {
+                status: 'planned',
+                reply,
+                intentSource,
+                parsedIntent: intent,
+                questions: [],
+                ambiguities: [],
+                resolvedPlaces,
+                warnings,
+                routeResult,
+                strippedForbiddenFields: strippedForbiddenFields.length ? strippedForbiddenFields : undefined,
+            };
+        } catch (err: any) {
+            const isBad = err instanceof BadRequestException;
+            const isUnavail = err instanceof ServiceUnavailableException;
+            return {
+                status: 'error',
+                errorCode: isUnavail ? 'GEO_DB_UNAVAILABLE' : isBad ? 'NO_COMPLIANT_ROUTE' : 'PLAN_FAILED',
+                reply: err?.message || '航线规划失败，请检查目标点、高度或安全余量后重试。',
+                intentSource,
+                parsedIntent: intent,
+                questions: [],
+                ambiguities: [],
+                resolvedPlaces,
+                warnings,
+                strippedForbiddenFields: strippedForbiddenFields.length ? strippedForbiddenFields : undefined,
+            };
+        }
+    }
+}

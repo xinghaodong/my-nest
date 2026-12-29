@@ -34,6 +34,7 @@ import { LowcodeCrudModule } from './lowcode-crud/lowcode-crud.module';
 import { DictModule } from './systemSetting/dict/dict.module';
 import { AuditLogModule } from './audit-log/audit-log.module';
 import { AuditLogInterceptor } from './audit-log/audit-log.interceptor';
+import { GeoRouteModule } from './geo-route/geo-route.module';
 
 @Module({
     imports: [
@@ -94,6 +95,7 @@ import { AuditLogInterceptor } from './audit-log/audit-log.interceptor';
         LowcodeCrudModule,
         DictModule,
         AuditLogModule,
+        GeoRouteModule,
     ],
     controllers: [AppController],
     providers: [
