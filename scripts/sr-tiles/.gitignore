@@ -1,0 +1,13 @@
+realesrgan/
+tiles/
+tiles_z18/
+*.png
+*.jpg
+*.jpeg
+*.zip
+*.bin
+*.param
+*.exe
+*.dll
+__pycache__/
+_tmp_*
