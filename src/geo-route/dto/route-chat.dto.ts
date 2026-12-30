@@ -13,6 +13,7 @@ import {
     Min,
     ValidateNested,
 } from 'class-validator';
+import { WaypointInputDto } from './route-plan.dto';
 
 export class ChatHistoryItemDto {
     @IsIn(['user', 'assistant'])
@@ -93,6 +94,13 @@ export class RouteChatContextDto {
     @Min(10)
     @Max(200)
     safetyMargin?: number;
+
+    @IsOptional()
+    @IsArray()
+    @ArrayMaxSize(150)
+    @ValidateNested({ each: true })
+    @Type(() => WaypointInputDto)
+    currentWaypoints?: WaypointInputDto[];
 }
 
 export class ConfirmPlaceSelectionDto {

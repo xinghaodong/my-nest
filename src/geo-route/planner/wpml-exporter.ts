@@ -1,9 +1,10 @@
 import AdmZip from 'adm-zip';
 import { RouteWaypoint, ValidationReport } from './route-validator';
+import { WaypointAction, sanitizeWaypointActions } from './waypoint-actions';
 
 /**
  * DJI Matrice 4TD 真机/司空 2 WPML 1.0.6 枚举值
- * 已通过用户提供的司空 2 导出样例 `新建航点航线(13).kmz` 逐字段核实确认
+ * 已通过用户提供的司空 2 导出样例 `新建航点航线(13).kmz` 与 `航点航线测试.kmz` 逐字段核实确认
  */
 export const MATRICE_4TD_WPML_ENUM = {
     namespace: 'http://www.dji.com/wpmz/1.0.6',
@@ -57,6 +58,91 @@ function fmtNum(n: number, digits = 6): string {
     const v = Number(n);
     if (!Number.isFinite(v)) return '0';
     return Number(v.toFixed(digits)).toString();
+}
+
+/**
+ * 构建单个航点的 `<wpml:actionGroup>`（严格对齐 `航点航线测试.kmz` 真机字段）
+ * 注意：
+ * - `template.kml` 中的 `takePhoto` 不含 `<wpml:payloadLensIndex>`
+ * - `waylines.wpml` 中的 `takePhoto` 包含 `<wpml:payloadLensIndex>visable,ir</wpml:payloadLensIndex>`
+ */
+function buildActionGroupXml(
+    actions: WaypointAction[] | undefined,
+    waypointIdx: number,
+    actionGroupId: number,
+    isWaylines: boolean,
+): string {
+    const clean = sanitizeWaypointActions(actions);
+    if (clean.length === 0) return '';
+
+    const actionNodes = clean
+        .map((act, actionIdx) => {
+            if (act.type === 'rotateYaw') {
+                return `          <wpml:action>
+            <wpml:actionId>${actionIdx}</wpml:actionId>
+            <wpml:actionActuatorFunc>rotateYaw</wpml:actionActuatorFunc>
+            <wpml:actionActuatorFuncParam>
+              <wpml:aircraftHeading>${fmtNum(act.headingDeg, 3)}</wpml:aircraftHeading>
+              <wpml:aircraftPathMode>counterClockwise</wpml:aircraftPathMode>
+            </wpml:actionActuatorFuncParam>
+          </wpml:action>`;
+            }
+            if (act.type === 'gimbalPitch') {
+                return `          <wpml:action>
+            <wpml:actionId>${actionIdx}</wpml:actionId>
+            <wpml:actionActuatorFunc>gimbalRotate</wpml:actionActuatorFunc>
+            <wpml:actionActuatorFuncParam>
+              <wpml:gimbalHeadingYawBase>north</wpml:gimbalHeadingYawBase>
+              <wpml:gimbalRotateMode>absoluteAngle</wpml:gimbalRotateMode>
+              <wpml:gimbalPitchRotateEnable>1</wpml:gimbalPitchRotateEnable>
+              <wpml:gimbalPitchRotateAngle>${fmtNum(act.pitchDeg, 2)}</wpml:gimbalPitchRotateAngle>
+              <wpml:gimbalRollRotateEnable>0</wpml:gimbalRollRotateEnable>
+              <wpml:gimbalRollRotateAngle>0</wpml:gimbalRollRotateAngle>
+              <wpml:gimbalYawRotateEnable>0</wpml:gimbalYawRotateEnable>
+              <wpml:gimbalYawRotateAngle>0</wpml:gimbalYawRotateAngle>
+              <wpml:gimbalRotateTimeEnable>0</wpml:gimbalRotateTimeEnable>
+              <wpml:gimbalRotateTime>0</wpml:gimbalRotateTime>
+              <wpml:payloadPositionIndex>${MATRICE_4TD_WPML_ENUM.payloadPositionIndex}</wpml:payloadPositionIndex>
+            </wpml:actionActuatorFuncParam>
+          </wpml:action>`;
+            }
+            if (act.type === 'hover') {
+                return `          <wpml:action>
+            <wpml:actionId>${actionIdx}</wpml:actionId>
+            <wpml:actionActuatorFunc>hover</wpml:actionActuatorFunc>
+            <wpml:actionActuatorFuncParam>
+              <wpml:hoverTime>${fmtNum(act.hoverTimeSec, 2)}</wpml:hoverTime>
+            </wpml:actionActuatorFuncParam>
+          </wpml:action>`;
+            }
+            // takePhoto
+            const lensLine = isWaylines
+                ? `\n              <wpml:payloadLensIndex>visable,ir</wpml:payloadLensIndex>`
+                : '';
+            const suffixLine = act.fileSuffix
+                ? `\n              <wpml:fileSuffix>${escapeXml(act.fileSuffix)}</wpml:fileSuffix>`
+                : '';
+            return `          <wpml:action>
+            <wpml:actionId>${actionIdx}</wpml:actionId>
+            <wpml:actionActuatorFunc>takePhoto</wpml:actionActuatorFunc>
+            <wpml:actionActuatorFuncParam>
+              <wpml:payloadPositionIndex>${MATRICE_4TD_WPML_ENUM.payloadPositionIndex}</wpml:payloadPositionIndex>
+              <wpml:useGlobalPayloadLensIndex>1</wpml:useGlobalPayloadLensIndex>${lensLine}${suffixLine}
+            </wpml:actionActuatorFuncParam>
+          </wpml:action>`;
+        })
+        .join('\n');
+
+    return `        <wpml:actionGroup>
+          <wpml:actionGroupId>${actionGroupId}</wpml:actionGroupId>
+          <wpml:actionGroupStartIndex>${waypointIdx}</wpml:actionGroupStartIndex>
+          <wpml:actionGroupEndIndex>${waypointIdx}</wpml:actionGroupEndIndex>
+          <wpml:actionGroupMode>sequence</wpml:actionGroupMode>
+          <wpml:actionTrigger>
+            <wpml:actionTriggerType>reachPoint</wpml:actionTriggerType>
+          </wpml:actionTrigger>
+${actionNodes}
+        </wpml:actionGroup>`;
 }
 
 /**
@@ -114,10 +200,14 @@ export function buildDjiWpmlKmz(input: BuildWpmlKmzInput): BuildWpmlKmzResult {
       </wpml:payloadInfo>`;
 
     // 1. wpmz/template.kml
+    let tplActionGroupSeq = 0;
     const templatePlacemarks = waypoints
         .map((wp, idx) => {
             const relH = fmtNum(relHeights[idx], 6);
             const wpSpeed = fmtNum(Math.max(1, Math.min(21, wp.speed || safeSpeed)), 2);
+            const agXml = buildActionGroupXml(wp.actions, idx, tplActionGroupSeq, false);
+            if (agXml) tplActionGroupSeq++;
+            const agBlock = agXml ? `\n${agXml}` : '';
             return `      <Placemark>
         <Point>
           <coordinates>
@@ -142,7 +232,7 @@ export function buildDjiWpmlKmz(input: BuildWpmlKmzInput): BuildWpmlKmzResult {
         <wpml:useGlobalSpeed>1</wpml:useGlobalSpeed>
         <wpml:useGlobalHeadingParam>1</wpml:useGlobalHeadingParam>
         <wpml:useGlobalTurnParam>1</wpml:useGlobalTurnParam>
-        <wpml:useStraightLine>1</wpml:useStraightLine>
+        <wpml:useStraightLine>1</wpml:useStraightLine>${agBlock}
         <wpml:isRisky>0</wpml:isRisky>
         <wpml:waypointWorkType>0</wpml:waypointWorkType>
       </Placemark>`;
@@ -199,10 +289,14 @@ ${templatePlacemarks}
 `;
 
     // 2. wpmz/waylines.wpml
+    let wlActionGroupSeq = 0;
     const waylinePlacemarks = waypoints
         .map((wp, idx) => {
             const relH = fmtNum(relHeights[idx], 6);
             const wpSpeed = fmtNum(Math.max(1, Math.min(21, wp.speed || safeSpeed)), 2);
+            const agXml = buildActionGroupXml(wp.actions, idx, wlActionGroupSeq, true);
+            if (agXml) wlActionGroupSeq++;
+            const agBlock = agXml ? `\n${agXml}` : '';
             return `      <Placemark>
         <Point>
           <coordinates>
@@ -224,7 +318,7 @@ ${templatePlacemarks}
           <wpml:waypointTurnMode>toPointAndStopWithDiscontinuityCurvature</wpml:waypointTurnMode>
           <wpml:waypointTurnDampingDist>0</wpml:waypointTurnDampingDist>
         </wpml:waypointTurnParam>
-        <wpml:useStraightLine>1</wpml:useStraightLine>
+        <wpml:useStraightLine>1</wpml:useStraightLine>${agBlock}
         <wpml:waypointGimbalHeadingParam>
           <wpml:waypointGimbalPitchAngle>0</wpml:waypointGimbalPitchAngle>
           <wpml:waypointGimbalYawAngle>0</wpml:waypointGimbalYawAngle>

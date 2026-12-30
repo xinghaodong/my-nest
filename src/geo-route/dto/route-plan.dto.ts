@@ -26,6 +26,34 @@ export class LatLonDto {
     lat: number;
 }
 
+export class WaypointActionDto {
+    @IsIn(['rotateYaw', 'gimbalPitch', 'hover', 'takePhoto'])
+    type: 'rotateYaw' | 'gimbalPitch' | 'hover' | 'takePhoto';
+
+    @IsOptional()
+    @IsNumber()
+    @Min(-180)
+    @Max(360)
+    headingDeg?: number;
+
+    @IsOptional()
+    @IsNumber()
+    @Min(-90)
+    @Max(30)
+    pitchDeg?: number;
+
+    @IsOptional()
+    @IsNumber()
+    @Min(1)
+    @Max(600)
+    hoverTimeSec?: number;
+
+    @IsOptional()
+    @IsString()
+    @MaxLength(32)
+    fileSuffix?: string;
+}
+
 export class WaypointInputDto {
     @IsOptional()
     @IsNumber()
@@ -65,6 +93,13 @@ export class WaypointInputDto {
     @IsOptional()
     @IsNumber()
     heading?: number;
+
+    @IsOptional()
+    @IsArray()
+    @ArrayMaxSize(10)
+    @ValidateNested({ each: true })
+    @Type(() => WaypointActionDto)
+    actions?: WaypointActionDto[];
 }
 
 export class PlanRouteDto {

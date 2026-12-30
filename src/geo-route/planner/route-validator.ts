@@ -1,6 +1,7 @@
 import { DroneProfile } from './drone-profiles';
 import { createLocalProjection, haversineDistanceM, pointToRingDist, pointToSegmentDist, segmentToRingDist, dist2D } from './geo-math';
 import { SpatialNoFlyZone, SpatialObstacle } from './astar-planner';
+import { WaypointAction } from './waypoint-actions';
 
 export interface RouteWaypoint {
     seq: number;
@@ -12,7 +13,7 @@ export interface RouteWaypoint {
     speed: number;
     heading: number;
     groundAsl: number;
-    actions: any[];
+    actions: WaypointAction[];
 }
 
 export interface ValidationIssue {

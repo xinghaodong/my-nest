@@ -25,6 +25,45 @@ export class Cesium {
     @Column()
     trackmileage: string;
 
+    @Column({ name: 'height_mode', type: 'varchar', length: 16, default: 'RELATIVE' })
+    heightMode: 'RELATIVE' | 'ASL';
+
+    @Column({ name: 'return_to_home', type: 'boolean', default: false })
+    returnToHome: boolean;
+
+    @Column({ name: 'cruise_height', type: 'double', nullable: true })
+    cruiseHeight: number | null;
+
+    @Column({ name: 'safety_margin', type: 'double', default: 30 })
+    safetyMargin: number;
+
+    @Column({ name: 'is_simulated', type: 'boolean', default: false })
+    isSimulated: boolean;
+
+    @Column({ name: 'validation_passed', type: 'boolean', default: true })
+    validationPassed: boolean;
+
+    @Column({ name: 'data_version', type: 'varchar', length: 64, nullable: true })
+    dataVersion: string | null;
+
+    @Column({ name: 'dock_name', type: 'varchar', length: 128, nullable: true })
+    dockName: string | null;
+
+    @Column({ name: 'end_name', type: 'varchar', length: 128, nullable: true })
+    endName: string | null;
+
+    @Column({ name: 'via_roads', type: 'json', nullable: true })
+    viaRoads: string[] | null;
+
+    @Column({ name: 'target_points', type: 'json', nullable: true })
+    targetPoints: Array<{ name?: string; lon: number; lat: number }> | null;
+
+    @Column({ name: 'input_hash', type: 'varchar', length: 32, nullable: true })
+    inputHash: string | null;
+
+    @Column({ name: 'action_waypoint_count', type: 'int', default: 0 })
+    actionWaypointCount: number;
+
     @CreateDateColumn({ type: 'timestamp' })
     created_at: Date;
 

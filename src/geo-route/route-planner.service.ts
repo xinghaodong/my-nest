@@ -14,6 +14,7 @@ import { MATRICE_4TD_PROFILE } from './planner/drone-profiles';
 import { LonLat, computeBearingDeg, haversineDistanceM } from './planner/geo-math';
 import { SpatialNoFlyZone, SpatialObstacle, SpatialRoad, runAStarSegment } from './planner/astar-planner';
 import { RouteWaypoint, validateRoute } from './planner/route-validator';
+import { sanitizeWaypointActions } from './planner/waypoint-actions';
 import { buildDjiWpmlKmz } from './planner/wpml-exporter';
 import { ShanxiDemSampler } from './utils/dem-sampler';
 
@@ -252,6 +253,14 @@ export class RoutePlannerService implements OnModuleDestroy {
         const takeoffGroundAsl = await this.sampleGroundAsl(dto.from.lon, dto.from.lat);
         const baseFlightAsl = heightMode === 'ASL' ? cruiseHeight : takeoffGroundAsl + cruiseHeight;
 
+        if (heightMode === 'ASL' && baseFlightAsl < takeoffGroundAsl + profile.groundClearanceM) {
+            throw new BadRequestException(
+                `当前为正高 ASL 模式，设定高度 ${Math.round(cruiseHeight)}m 低于起飞点最低安全正高 ${Math.round(
+                    takeoffGroundAsl + profile.groundClearanceM,
+                )}m（起飞点地面海拔约 ${Math.round(takeoffGroundAsl)}m）。请切换为「相对起飞」模式或提高正高值后重试`,
+            );
+        }
+
         const baseCorridorWidth = Math.max(1000, Math.min(5000, totalSpineM * 0.35));
         const attempts = [baseCorridorWidth, Math.min(8000, baseCorridorWidth * 2)];
 
@@ -440,7 +449,7 @@ export class RoutePlannerService implements OnModuleDestroy {
                 speed: w.speed ?? defaultSpeed,
                 heading,
                 groundAsl,
-                actions: [],
+                actions: sanitizeWaypointActions(w.actions),
             });
         }
 

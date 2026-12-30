@@ -7,10 +7,25 @@ import {
 import { useAgentLlm } from '../common/llm/use-agent-llm';
 import { ConfirmPlaceSelectionDto, RouteChatContextDto, RouteChatDto } from './dto/route-chat.dto';
 import { haversineDistanceM } from './planner/geo-math';
+import {
+    WaypointAction,
+    WaypointActionType,
+    formatWaypointActionsSummary,
+    mergeWaypointActions,
+    normalizeAircraftHeadingDeg,
+    sanitizeWaypointActions,
+} from './planner/waypoint-actions';
 import { RoutePlannerService } from './route-planner.service';
 
 export type ChatStatus = 'need_info' | 'need_disambiguation' | 'planned' | 'chat' | 'error';
 export type IntentSource = 'llm' | 'rule-fallback';
+
+export interface ActionOpIntent {
+    scope: 'target' | 'all_targets' | 'end' | 'all' | 'clear';
+    targetName?: string | null;
+    clearMode?: 'all' | WaypointActionType;
+    actions: WaypointAction[];
+}
 
 export interface ParsedRouteIntent {
     dockName: string | null;
@@ -23,6 +38,7 @@ export interface ParsedRouteIntent {
     heightMode: 'RELATIVE' | 'ASL' | null;
     speed: number | null;
     safetyMargin: number | null;
+    actionOps: ActionOpIntent[];
     actionHint: 'plan' | 'clarify' | 'reset' | 'chat';
     chatReply: string | null;
     missingFields: string[];
@@ -151,7 +167,13 @@ const LLM_SYSTEM_PROMPT = `你是无人机航线规划系统的意图解析器�
 5. 若用户说“去 A 之前先去 B”或“在 A 前面加上 B”，必须保留当前上下文其他航点并把 B 插在 A 前面放入 targetNames。
 6. 只有用户明确说“沿着/沿/顺着/贴着 XX 路”时才填入 viaRoadNames；若说“先去/再去/去/飞到 长风街”这类出行目标，优先放入 targetNames 而非 viaRoadNames。
 7. 若用户只是打招呼、问你是谁、问你能干嘛/怎么用、致谢或轻松闲聊（不含任何航线规划/修改指令），设 "actionHint": "chat" 并在 "chatReply" 中用 1~2 句友善中文简短回复（≤120字，严禁出现坐标、里程或虚构航线数字）；否则 "chatReply" 为 null。
-8. 只能输出以下白名单字段的纯 JSON 对象，不要附加解释或 Markdown：
+8. 航点动作概念边界（务必分清）：
+   - rotateYaw = 机身水平方位/偏航角（仅当用户提及方位或偏航角时填写，北=0，东=90，南=180，西=-90）；
+   - gimbalPitch = 相机镜头上下俯仰角（-90=正下/俯拍，-45=斜拍，0=正前/水平平视/朝前拍）；
+   - hover = 原地悬停秒数（1~600）；
+   - takePhoto = 拍照（若用户表达了“俯拍/斜拍/平拍/朝前拍/拍照”等拍摄语义，应同时包含 takePhoto）。
+   - 用户说“不要俯拍/朝前拍/改成平视”等只改镜头角度的指令时，应只修改 gimbalPitch=0（不要误改 rotateYaw）；说“不要/取消某动作”时只用 clear 移除对应 clearMode，不要顺手改其他已有动作。
+9. 只能输出以下白名单字段的纯 JSON 对象，不要附加解释或 Markdown：
 {
   "dockName": string | null,        // 起飞/降落机巢名称（如"迎泽公园"），未提及为 null
   "targetNames": string[],          // 巡检目标地点名称数组（如["太原站","五一广场"]），未提及为 []
@@ -163,6 +185,19 @@ const LLM_SYSTEM_PROMPT = `你是无人机航线规划系统的意图解析器�
   "heightMode": "RELATIVE" | "ASL" | null, // 提到海拔/ASL 为 "ASL"，提到相对/离地为 "RELATIVE"，未提及为 null
   "speed": number | null,           // 飞行速度（m/s，1~21），未提及为 null
   "safetyMargin": number | null,    // 安全余量/避障距离（米，10~200），未提及为 null
+  "actionOps": [                    // 仅当用户提到航点动作（航向角/云台俯仰/悬停/拍照/清空动作）时填写，否则为 []；严禁输出坐标或航点编号！
+    {
+      "scope": "target" | "all_targets" | "end" | "all" | "clear", // target=指定地名, all_targets=所有巡检点, end=终点, all=所有航点(不含起飞), clear=清空动作
+      "targetName": string | null,  // scope为target或按地名clear时填地名，其余为null
+      "clearMode": "all" | "takePhoto" | "hover" | "gimbalPitch" | "rotateYaw" | null, // 仅clear时填写，默认"all"
+      "actions": [                  // 支持的动作：rotateYaw(航向deg,-180~180,北0东90南180西-90) / gimbalPitch(俯仰deg,-90~30) / hover(秒,1~600) / takePhoto
+        { "type": "rotateYaw", "headingDeg": -90 },
+        { "type": "gimbalPitch", "pitchDeg": -90 },
+        { "type": "hover", "hoverTimeSec": 10 },
+        { "type": "takePhoto" }
+      ]
+    }
+  ],
   "actionHint": "plan" | "clarify" | "reset" | "chat", // 清空重置为 "reset"，打招呼/问答/闲聊为 "chat"，其余规划/补充参数为 "plan"
   "chatReply": string | null,       // 仅 actionHint="chat" 时填写简短友善回复（严禁含坐标/数字指标），其余为 null
   "missingFields": string[]         // 认为用户未明确提供的字段名（如 ["target","cruiseHeight","speed"]）
@@ -180,6 +215,7 @@ function createEmptyIntent(): ParsedRouteIntent {
         heightMode: null,
         speed: null,
         safetyMargin: null,
+        actionOps: [],
         actionHint: 'plan',
         chatReply: null,
         missingFields: [],
@@ -357,6 +393,7 @@ export function sanitizeLlmIntent(rawObj: unknown): {
     }
     intent.speed = parseFiniteInRange(src.speed, 1, 21);
     intent.safetyMargin = parseFiniteInRange(src.safetyMargin, 10, 200);
+    intent.actionOps = sanitizeActionOps(src.actionOps);
 
     if (
         src.actionHint === 'plan' ||
@@ -393,6 +430,7 @@ export function sanitizeLlmIntent(rawObj: unknown): {
             intent.heightMode !== null ||
             intent.speed !== null ||
             intent.safetyMargin !== null ||
+            intent.actionOps.length > 0 ||
             intent.actionHint === 'reset' ||
             intent.actionHint === 'chat',
     );
@@ -402,6 +440,191 @@ export function sanitizeLlmIntent(rawObj: unknown): {
         strippedForbiddenFields: forbidden,
         hasAnySignal,
     };
+}
+
+const ALLOWED_ACTION_SCOPES = new Set(['target', 'all_targets', 'end', 'all', 'clear']);
+const ALLOWED_CLEAR_MODES = new Set(['all', 'takePhoto', 'hover', 'gimbalPitch', 'rotateYaw']);
+
+export function sanitizeActionOps(raw: unknown): ActionOpIntent[] {
+    if (!Array.isArray(raw) || raw.length === 0) return [];
+    const out: ActionOpIntent[] = [];
+    for (const item of raw) {
+        if (!item || typeof item !== 'object') continue;
+        const obj = item as Record<string, unknown>;
+        const scope = typeof obj.scope === 'string' && ALLOWED_ACTION_SCOPES.has(obj.scope)
+            ? (obj.scope as ActionOpIntent['scope'])
+            : null;
+        if (!scope) continue;
+
+        let targetName: string | null = null;
+        if (typeof obj.targetName === 'string' && obj.targetName.trim()) {
+            const cleaned = cleanPlaceToken(obj.targetName);
+            targetName = cleaned && !isPlaceholderPlaceName(cleaned) ? cleaned : null;
+        }
+        if (scope === 'target' && !targetName) continue;
+
+        if (scope === 'clear') {
+            const clearMode =
+                typeof obj.clearMode === 'string' && ALLOWED_CLEAR_MODES.has(obj.clearMode)
+                    ? (obj.clearMode as ActionOpIntent['clearMode'])
+                    : 'all';
+            out.push({ scope: 'clear', targetName, clearMode, actions: [] });
+        } else {
+            const actions = sanitizeWaypointActions(obj.actions);
+            if (actions.length === 0) continue;
+            out.push({ scope, targetName, actions });
+        }
+        if (out.length >= 8) break;
+    }
+    return out;
+}
+
+const CARDINAL_HEADING_MAP: ReadonlyArray<[RegExp, number]> = [
+    [/(?:朝|向|面向|机头朝|机身朝)\s*(?:正?东北)/, 45],
+    [/(?:朝|向|面向|机头朝|机身朝)\s*(?:正?东南)/, 135],
+    [/(?:朝|向|面向|机头朝|机身朝)\s*(?:正?西南)/, -135],
+    [/(?:朝|向|面向|机头朝|机身朝)\s*(?:正?西北)/, -45],
+    [/(?:朝|向|面向|机头朝|机身朝)\s*(?:正?北)/, 0],
+    [/(?:朝|向|面向|机头朝|机身朝)\s*(?:正?东)/, 90],
+    [/(?:朝|向|面向|机头朝|机身朝)\s*(?:正?南)/, 180],
+    [/(?:朝|向|面向|机头朝|机身朝)\s*(?:正?西)/, -90],
+];
+
+const ACTION_CLAUSE_STRIP_RE =
+    /(?:并|且|并且|然后|再|同时|顺便)?(?:悬停\s*\d{1,3}(?:\.\d+)?\s*(?:s|秒)|(?:云台|镜头)(?:俯仰角?|角度|朝向)?\s*(?:向下|朝下|向上|朝上|俯|仰)?\s*-?\d{1,2}(?:\.\d+)?\s*(?:度|°)?|(?:云台|镜头)(?:垂直)?(?:向下|朝下|水平)|(?:无人机|机身|机头|航向角?|偏航角?)\s*(?:设为|调到|转到|朝|为|是|:|：)?\s*-?\d{1,3}(?:\.\d+)?\s*(?:度|°)|(?:朝|向|面向|机头朝|机身朝)\s*正?(?:东北|东南|西南|西北|北|东|南|西)|垂直俯拍|俯拍|斜拍(?:\s*\d{1,2}\s*(?:度|°))?|平拍|水平拍|拍(?:张|一张|个|下)?照|拍照|抓拍|拍摄)/gi;
+
+function extractActionsFromText(text: string): WaypointAction[] {
+    const actions: WaypointAction[] = [];
+
+    // 1. 航向角（优先数值，其次方位词）
+    const yawNumMatch = text.match(
+        /(?:航向角?|机身朝向?|偏航角?|机头朝向?)\s*(?:设为|调到|转到|朝|为|是|:|：)?\s*(-?\d{1,3}(?:\.\d+)?)\s*(?:度|°)?/i,
+    );
+    if (yawNumMatch) {
+        const val = Number(yawNumMatch[1]);
+        if (Number.isFinite(val) && val >= -180 && val <= 360) {
+            actions.push({ type: 'rotateYaw', headingDeg: normalizeAircraftHeadingDeg(val) });
+        }
+    } else {
+        for (const [re, deg] of CARDINAL_HEADING_MAP) {
+            if (re.test(text)) {
+                actions.push({ type: 'rotateYaw', headingDeg: deg });
+                break;
+            }
+        }
+    }
+
+    // 2. 云台俯仰（含预设快捷语义；避开“不要俯拍/别俯拍/取消俯拍/不用俯拍”等否定表达）
+    const hasNegatedNadir = /(?:不要|别|不用|取消|去掉|删掉|停止|别再).{0,2}(?:垂直)?俯拍/.test(text);
+    const gimbalNumMatch = text.match(
+        /(?:云台|镜头)(?:俯仰角?|角度|朝向)?\s*(?:设为|调到|转到|到|为|是|:|：)?\s*(向下|朝下|俯|向上|朝上|仰)?\s*(-?\d{1,2}(?:\.\d+)?)\s*(?:度|°)/i,
+    );
+    if (gimbalNumMatch) {
+        const dir = gimbalNumMatch[1] || '';
+        let deg = Number(gimbalNumMatch[2]);
+        if (Number.isFinite(deg)) {
+            if (/(?:向下|朝下|俯)/.test(dir) && deg > 0) deg = -deg;
+            actions.push({ type: 'gimbalPitch', pitchDeg: deg });
+        }
+    } else if (!hasNegatedNadir && /(?:垂直俯拍|俯拍|云台垂直向下|云台朝下|镜头朝下|镜头向下)/.test(text)) {
+        actions.push({ type: 'gimbalPitch', pitchDeg: -90 });
+    } else {
+        const obliqueMatch = text.match(/斜拍\s*(\d{1,2})?\s*(?:度|°)?/);
+        if (obliqueMatch) {
+            const deg = obliqueMatch[1] ? -Math.abs(Number(obliqueMatch[1])) : -45;
+            actions.push({ type: 'gimbalPitch', pitchDeg: deg });
+        } else if (hasNegatedNadir || /(?:平拍|水平拍|朝前拍|往前拍|向前拍|平视|正前方拍|云台水平|镜头水平)/.test(text)) {
+            actions.push({ type: 'gimbalPitch', pitchDeg: 0 });
+        }
+    }
+
+    // 3. 悬停
+    const hoverMatch = text.match(/悬停\s*(\d{1,3}(?:\.\d+)?)\s*(?:s|秒)/i);
+    if (hoverMatch) {
+        const sec = Number(hoverMatch[1]);
+        if (Number.isFinite(sec) && sec >= 1 && sec <= 600) {
+            actions.push({ type: 'hover', hoverTimeSec: sec });
+        }
+    }
+
+    // 4. 拍照（俯拍/斜拍/平拍 默认附带拍照）
+    if (/(?:拍照|拍张照|拍一张|拍下照|拍个照|抓拍|拍摄|垂直俯拍|俯拍|斜拍|平拍|水平拍)/.test(text)) {
+        actions.push({ type: 'takePhoto' });
+    }
+
+    return sanitizeWaypointActions(actions);
+}
+
+/**
+ * 确定性规则解析航点动作指令（零外网依赖）
+ */
+export function parseActionOpsByRules(message: string): ActionOpIntent[] {
+    const text = (message || '').trim();
+    if (!text) return [];
+
+    // 0. 清空/取消动作指令
+    const clearMatch = text.match(
+        /(?:取消|清空|清除|去掉|删掉|删除)\s*(?:([\u4e00-\u9fa5A-Za-z0-9·\-（）()]{2,20}?)的)?\s*(?:所有|全部)?\s*(?:航点)?\s*(拍照|悬停|云台|航向角?|动作)/,
+    );
+    if (clearMatch && !/(?:清空|重置|清除)(?:航线|路线|所有|全部)?$/.test(text)) {
+        const rawTarget = clearMatch[1] ? cleanPlaceToken(clearMatch[1]) : '';
+        const what = clearMatch[2] || '动作';
+        const clearMode: ActionOpIntent['clearMode'] = what.includes('拍照')
+            ? 'takePhoto'
+            : what.includes('悬停')
+              ? 'hover'
+              : what.includes('云台')
+                ? 'gimbalPitch'
+                : what.includes('航向')
+                  ? 'rotateYaw'
+                  : 'all';
+        const isValidTarget =
+            rawTarget &&
+            !isPlaceholderPlaceName(rawTarget) &&
+            !/^(?:所有|全部|每个|各个|各|巡检点|航点|目标点|这|那)$/.test(rawTarget);
+        return [
+            {
+                scope: 'clear',
+                targetName: isValidTarget ? rawTarget : null,
+                clearMode,
+                actions: [],
+            },
+        ];
+    }
+
+    const actions = extractActionsFromText(text);
+    if (actions.length === 0) return [];
+
+    // 判断作用域
+    if (/(?:所有|全部|每个|各个|各)\s*(?:中间)?\s*(?:巡检点|目标点|航点|点位|点)/.test(text)) {
+        const scope = /所有航点|全部航点/.test(text) ? 'all' : 'all_targets';
+        return [{ scope, targetName: null, actions }];
+    }
+
+    // 「到 XX 悬停/拍照/云台...」或「在 XX 悬停/拍照/云台...」（避免把“从A起飞去B”整段误吞）
+    const targetActionMatch = text.match(
+        /(?:到|在)\s*([\u4e00-\u9fa5A-Za-z0-9·\-（）()]{2,24}?)\s*(?:时|处|上方|上空)?(?:[，,\s]*)(?:悬停|拍照|拍张|拍一|垂直俯拍|俯拍|斜拍|平拍|水平拍|云台|镜头|航向|机身|机头|朝正?(?:东北|东南|西南|西北|北|东|南|西))/,
+    );
+    if (targetActionMatch) {
+        const candidate = cleanPlaceToken(targetActionMatch[1]);
+        if (candidate === '终点') {
+            return [{ scope: 'end', targetName: null, actions }];
+        }
+        if (
+            candidate &&
+            !isPlaceholderPlaceName(candidate) &&
+            !/^(?:每个|所有|全部|各个|这个|当前|起飞|出发)$/.test(candidate)
+        ) {
+            return [{ scope: 'target', targetName: candidate, actions }];
+        }
+    }
+
+    if (/终点/.test(text)) {
+        return [{ scope: 'end', targetName: null, actions }];
+    }
+
+    // 默认作用域为巡检点（点对点无中间巡检点时由挂载器自动落到终点）
+    return [{ scope: 'all_targets', targetName: null, actions }];
 }
 
 /**
@@ -418,10 +641,14 @@ export function parseRouteIntentByRules(message: string): ParsedRouteIntent {
         return intent;
     }
 
-    // 0b. 轻量闲聊 / 身份问答 / 使用引导（不含航线参数与起终点指令）
+    // 0a. 提前抽取航点动作指令
+    intent.actionOps = parseActionOpsByRules(text);
+
+    // 0b. 轻量闲聊 / 身份问答 / 使用引导（不含航线参数与起终点/动作指令）
     if (
+        intent.actionOps.length === 0 &&
         CHITCHAT_SIGNAL_RE.test(text) &&
-        !/(?:起飞|出发|飞往|飞向|飞到|巡检|终点|绕开|避开|\d+\s*(?:m|米|m\/s))/i.test(text)
+        !/(?:起飞|出发|飞往|飞向|飞到|巡检|终点|绕开|避开|拍照|悬停|云台|航向|俯拍|斜拍|\d+\s*(?:m|米|m\/s))/i.test(text)
     ) {
         intent.actionHint = 'chat';
         if (/(?:谢谢|多谢|感谢|辛苦了)/.test(text)) {
@@ -504,6 +731,7 @@ export function parseRouteIntentByRules(message: string): ParsedRouteIntent {
         .replace(/\d{2,4}\s*(?:m|米)(?!\/|每秒|\/秒)/gi, ' ')
         .replace(/(?:并|且|并且|然后|再|顺便)?(?:沿着|沿|顺着|贴着)\s*[\u4e00-\u9fa5A-Za-z0-9、和与及]{2,30}?(?:大街|大道|主干道|快速路|高速|高架|环路|公路|路|街|巷|桥)/g, ' ')
         .replace(/(?:并|且|并且|然后|最后)?(?:飞回去|飞回|返航|返回|回去|闭环|不返航|单程|往返|巡检一圈|绕一圈|回到?机巢|回到?起飞点|回到?起点)/g, ' ')
+        .replace(ACTION_CLAUSE_STRIP_RE, ' ')
         .replace(/[，,。；;！!]/g, ' ')
         .replace(/\s+/g, ' ')
         .trim();
@@ -592,6 +820,7 @@ function mergeIntents(base: ParsedRouteIntent, override: ParsedRouteIntent): Par
         heightMode: override.heightMode ?? base.heightMode,
         speed: override.speed !== null ? override.speed : base.speed,
         safetyMargin: override.safetyMargin !== null ? override.safetyMargin : base.safetyMargin,
+        actionOps: override.actionOps.length > 0 ? override.actionOps : base.actionOps,
         actionHint: override.actionHint,
         chatReply: override.chatReply ?? null,
         missingFields: override.missingFields,
@@ -837,6 +1066,11 @@ export class RouteChatService {
                     .map(p => p.name?.trim())
                     .filter((n): n is string => Boolean(n) && !isPlaceholderPlaceName(n));
 
+                const ctxWps = Array.isArray(context?.currentWaypoints) ? context.currentWaypoints : [];
+                const lastWp = ctxWps.length > 0 ? ctxWps[ctxWps.length - 1] : null;
+                const endpointActions = lastWp ? sanitizeWaypointActions(lastWp.actions) : [];
+                const configuredWpCount = ctxWps.filter(w => sanitizeWaypointActions(w.actions).length > 0).length;
+
                 const safeContextSummary = {
                     hasDock: Boolean(context?.dock),
                     dockName: context?.dock && !dockIsPlaceholder ? rawDockName : null,
@@ -857,6 +1091,14 @@ export class RouteChatService {
                     heightMode: context?.heightMode ?? null,
                     speed: context?.speed ?? null,
                     safetyMargin: context?.safetyMargin ?? null,
+                    hasCurrentRoute: ctxWps.length >= 2,
+                    ...(ctxWps.length >= 2
+                        ? {
+                              currentWaypointCount: ctxWps.length,
+                              configuredActionWaypointCount: configuredWpCount,
+                              endpointActions,
+                          }
+                        : {}),
                 };
 
                 const userPrompt = [
@@ -895,6 +1137,7 @@ export class RouteChatService {
                         ruleIntent.cruiseHeight !== null ||
                         ruleIntent.speed !== null ||
                         ruleIntent.safetyMargin !== null ||
+                        ruleIntent.actionOps.length > 0 ||
                         ruleIntent.actionHint === 'reset' ||
                         ruleIntent.actionHint === 'chat',
                 );
@@ -923,6 +1166,22 @@ export class RouteChatService {
                 strippedForbiddenFields,
             };
         }
+
+        // 护栏：用户未明确提及“海拔/ASL/绝对高度”且高度 < 500m 时，禁止 LLM 误判为 ASL 模式（防止太原 90m ASL 飞进地底）
+        if (
+            currentIntent.actionHint !== 'reset' &&
+            currentIntent.heightMode === 'ASL' &&
+            ruleIntent.heightMode !== 'ASL' &&
+            ((currentIntent.cruiseHeight !== null && currentIntent.cruiseHeight < 500) ||
+                (currentIntent.cruiseHeight === null &&
+                    context?.cruiseHeight !== undefined &&
+                    context?.cruiseHeight !== null &&
+                    context.cruiseHeight < 500))
+        ) {
+            currentIntent = { ...currentIntent, heightMode: 'RELATIVE' };
+        }
+
+        // 语义理解交还给 LLM：成功返回合法 JSON 时，不再用规则正则强行覆盖/合并 actionOps（规则仅作失败/空意图时的纯兜底）
 
         // 若本句规则明确抓到了新起点（如“从长风桥东广场起飞…”）而 LLM 漏填 dockName，补回避免悄悄复用默认迎泽公园
         if (currentIntent.actionHint !== 'reset' && !currentIntent.dockName && ruleIntent.dockName) {
@@ -1152,6 +1411,221 @@ export class RouteChatService {
         }
     }
 
+    private findNamedPlaceIndexInWaypoints(
+        name: string,
+        candidates: Array<{ name: string; lon: number; lat: number }>,
+        waypoints: Array<{ lon: number; lat: number }>,
+    ): number {
+        const clean = name.trim();
+        if (!clean || waypoints.length === 0) return -1;
+        const normTarget = normalizePlaceKey(clean);
+        const matchPlace =
+            candidates.find(c => c.name.trim() === clean) ||
+            candidates.find(c => normalizePlaceKey(c.name) === normTarget) ||
+            candidates.find(c => {
+                const nc = normalizePlaceKey(c.name);
+                return nc && normTarget && (nc.includes(normTarget) || normTarget.includes(nc));
+            });
+        if (!matchPlace) return -1;
+
+        let bestIdx = -1;
+        let bestDist = Infinity;
+        for (let i = 0; i < waypoints.length; i++) {
+            const d = haversineDistanceM(waypoints[i], matchPlace);
+            if (d < bestDist) {
+                bestDist = d;
+                bestIdx = i;
+            }
+        }
+        return bestDist <= 30 ? bestIdx : -1;
+    }
+
+    private inheritActionsFromPrevious(
+        newWaypoints: any[],
+        prevWaypoints?: Array<{ lon: number; lat: number; actions?: any[] }>,
+    ): void {
+        if (!Array.isArray(prevWaypoints) || prevWaypoints.length === 0) return;
+        for (const prev of prevWaypoints) {
+            const cleanActions = sanitizeWaypointActions(prev.actions);
+            if (cleanActions.length === 0) continue;
+            let bestIdx = -1;
+            let bestDist = Infinity;
+            for (let i = 0; i < newWaypoints.length; i++) {
+                const d = haversineDistanceM(newWaypoints[i], prev);
+                if (d < bestDist) {
+                    bestDist = d;
+                    bestIdx = i;
+                }
+            }
+            if (bestIdx >= 0 && bestDist <= 20) {
+                newWaypoints[bestIdx].actions = mergeWaypointActions(
+                    newWaypoints[bestIdx].actions || [],
+                    cleanActions,
+                );
+            }
+        }
+    }
+
+    private applyActionOpsToWaypoints(params: {
+        waypoints: any[];
+        actionOps: ActionOpIntent[];
+        isClosedLoop: boolean;
+        dock: { name: string; lon: number; lat: number } | null;
+        targets: Array<{ name: string; lon: number; lat: number }>;
+        to: { name: string; lon: number; lat: number } | null;
+    }): { summaries: string[]; warnings: string[] } {
+        const { waypoints, actionOps, isClosedLoop, dock, targets, to } = params;
+        const summaries: string[] = [];
+        const warnings: string[] = [];
+        if (!actionOps.length || waypoints.length === 0) return { summaries, warnings };
+
+        const namedPool: Array<{ name: string; lon: number; lat: number }> = [];
+        if (dock) namedPool.push(dock);
+        for (const t of targets) namedPool.push(t);
+        if (to) namedPool.push(to);
+
+        const lastDisplayIdx = isClosedLoop && waypoints.length >= 3 ? waypoints.length - 2 : waypoints.length - 1;
+
+        const findTargetWaypointIndices = (): number[] => {
+            const idxs: number[] = [];
+            for (const t of targets) {
+                const idx = this.findNamedPlaceIndexInWaypoints(t.name, [t], waypoints);
+                if (idx >= 0 && idx > 0 && !idxs.includes(idx)) idxs.push(idx);
+            }
+            return idxs;
+        };
+
+        for (const op of actionOps) {
+            if (op.scope === 'clear') {
+                const clearFn = (wp: any) => {
+                    const prev = sanitizeWaypointActions(wp.actions);
+                    if (!op.clearMode || op.clearMode === 'all') {
+                        wp.actions = [];
+                    } else {
+                        wp.actions = prev.filter(a => a.type !== op.clearMode);
+                    }
+                };
+                if (op.targetName) {
+                    const idx = this.findNamedPlaceIndexInWaypoints(op.targetName, namedPool, waypoints);
+                    if (idx >= 0) {
+                        clearFn(waypoints[idx]);
+                        summaries.push(`已清空航点 #${waypoints[idx].seq ?? idx + 1}（${op.targetName}）的${op.clearMode === 'all' || !op.clearMode ? '全部动作' : op.clearMode}`);
+                    } else {
+                        warnings.push(`当前航线未找到「${op.targetName}」，未清空动作`);
+                    }
+                } else {
+                    for (const wp of waypoints) clearFn(wp);
+                    const modeLabel =
+                        op.clearMode === 'takePhoto'
+                            ? '拍照'
+                            : op.clearMode === 'hover'
+                              ? '悬停'
+                              : op.clearMode === 'gimbalPitch'
+                                ? '云台俯仰'
+                                : op.clearMode === 'rotateYaw'
+                                  ? '航向角'
+                                  : '全部动作';
+                    summaries.push(`已清空所有航点的${modeLabel}`);
+                }
+                continue;
+            }
+
+            const opActions = sanitizeWaypointActions(op.actions);
+            if (opActions.length === 0) continue;
+            const actText = formatWaypointActionsSummary(opActions);
+
+            if (op.scope === 'target' && op.targetName) {
+                const idx = this.findNamedPlaceIndexInWaypoints(op.targetName, namedPool, waypoints);
+                if (idx >= 0) {
+                    waypoints[idx].actions = mergeWaypointActions(waypoints[idx].actions || [], opActions);
+                    summaries.push(`航点 #${waypoints[idx].seq ?? idx + 1}（${op.targetName}）：${actText}`);
+                } else {
+                    warnings.push(`当前航线未匹配到「${op.targetName}」，未挂载动作`);
+                }
+                continue;
+            }
+
+            if (op.scope === 'end') {
+                const idx = Math.max(0, lastDisplayIdx);
+                waypoints[idx].actions = mergeWaypointActions(waypoints[idx].actions || [], opActions);
+                const endLabel = to?.name || (isClosedLoop ? '末个巡检点' : '终点');
+                summaries.push(`航点 #${waypoints[idx].seq ?? idx + 1}（${endLabel}）：${actText}`);
+                continue;
+            }
+
+            if (op.scope === 'all') {
+                const startIdx = waypoints.length >= 2 ? 1 : 0;
+                const count = Math.max(0, lastDisplayIdx - startIdx + 1);
+                for (let i = startIdx; i <= lastDisplayIdx; i++) {
+                    waypoints[i].actions = mergeWaypointActions(waypoints[i].actions || [], opActions);
+                }
+                summaries.push(`已为 ${count} 个航点（不含起飞点）设置：${actText}`);
+                continue;
+            }
+
+            // scope === 'all_targets'
+            const targetIdxs = findTargetWaypointIndices();
+            if (targetIdxs.length > 0) {
+                for (const idx of targetIdxs) {
+                    waypoints[idx].actions = mergeWaypointActions(waypoints[idx].actions || [], opActions);
+                }
+                summaries.push(`已为 ${targetIdxs.length} 个巡检点设置：${actText}`);
+            } else {
+                // 点对点直飞无中间巡检点 -> 自动挂载到终点并明确提示
+                const idx = Math.max(0, lastDisplayIdx);
+                waypoints[idx].actions = mergeWaypointActions(waypoints[idx].actions || [], opActions);
+                const endLabel = to?.name || '终点';
+                summaries.push(`当前为点对点直飞，已为终点 #${waypoints[idx].seq ?? idx + 1}（${endLabel}）设置：${actText}`);
+            }
+        }
+
+        return { summaries, warnings };
+    }
+
+    private isActionOnlyUpdate(
+        message: string,
+        intent: ParsedRouteIntent,
+        context?: RouteChatContextDto,
+    ): boolean {
+        if (intent.actionOps.length === 0) return false;
+        if (!context?.currentWaypoints || context.currentWaypoints.length < 2) return false;
+        if (
+            intent.cruiseHeight !== null ||
+            intent.heightMode !== null ||
+            intent.speed !== null ||
+            intent.safetyMargin !== null ||
+            intent.returnToHome !== null ||
+            intent.avoidWarningZones !== null ||
+            intent.viaRoadNames.length > 0
+        ) {
+            return false;
+        }
+        if (/(?:起飞|出发|先去|再去|顺便去|加上|插入|飞往|飞向|飞到|规划|重新生成)/.test(message)) {
+            return false;
+        }
+        const ctxDockName = context.dock?.name?.trim() || '';
+        if (intent.dockName && (!ctxDockName || normalizePlaceKey(intent.dockName) !== normalizePlaceKey(ctxDockName))) {
+            return false;
+        }
+        const opTargetNames = new Set(
+            intent.actionOps.map(op => op.targetName).filter((n): n is string => Boolean(n)).map(n => normalizePlaceKey(n)),
+        );
+        const ctxPlaceNames = new Set(
+            [
+                context.dock?.name,
+                context.to?.name,
+                ...(context.viaPoints || []).map(p => p.name),
+            ]
+                .filter((n): n is string => Boolean(n && !isPlaceholderPlaceName(n)))
+                .map(n => normalizePlaceKey(n)),
+        );
+        const allMentionedKnown = [...intent.targetNames, ...(intent.toName ? [intent.toName] : [])].every(n => {
+            const key = normalizePlaceKey(n);
+            return opTargetNames.has(key) || ctxPlaceNames.has(key);
+        });
+        return allMentionedKnown;
+    }
+
     private buildPlannedReply(params: {
         isClosedLoop: boolean;
         dockName: string;
@@ -1247,6 +1721,113 @@ export class RouteChatService {
                 warnings,
                 strippedForbiddenFields: strippedForbiddenFields.length ? strippedForbiddenFields : undefined,
             };
+        }
+
+        // 0c. 仅更新航点动作的快速路径（不重跑 A*，保留手动微调后的航点与坐标）
+        if (this.isActionOnlyUpdate(message, intent, context)) {
+            try {
+                const ctxDock = context!.dock
+                    ? {
+                          id: 'context-dock',
+                          name: context!.dock.name && !isPlaceholderPlaceName(context!.dock.name) ? context!.dock.name.trim() : '地图选定机巢',
+                          type: 'takeoff',
+                          lon: Number(context!.dock.lon),
+                          lat: Number(context!.dock.lat),
+                      }
+                    : null;
+                const ctxTargets = (context!.viaPoints || []).map((p, idx) => ({
+                    id: `context-target-${idx}`,
+                    name: p.name && !isPlaceholderPlaceName(p.name) ? p.name.trim() : `巡检点${idx + 1}`,
+                    type: 'poi',
+                    lon: Number(p.lon),
+                    lat: Number(p.lat),
+                }));
+                const ctxTo = context!.to
+                    ? {
+                          id: 'context-to',
+                          name: context!.to.name && !isPlaceholderPlaceName(context!.to.name) ? context!.to.name.trim() : '地图选定终点',
+                          type: 'poi',
+                          lon: Number(context!.to.lon),
+                          lat: Number(context!.to.lat),
+                      }
+                    : null;
+
+                resolvedPlaces.dock = ctxDock;
+                resolvedPlaces.targets = ctxTargets;
+                resolvedPlaces.to = ctxTo;
+                resolvedPlaces.viaRoads = context!.viaRoads || [];
+
+                const clonedWps = context!.currentWaypoints!.map(w => ({
+                    ...w,
+                    actions: sanitizeWaypointActions(w.actions),
+                }));
+
+                const isLoop = Boolean(
+                    context!.returnToHome ??
+                        (clonedWps.length >= 3 && haversineDistanceM(clonedWps[0], clonedWps[clonedWps.length - 1]) < 5),
+                );
+                const applied = this.applyActionOpsToWaypoints({
+                    waypoints: clonedWps,
+                    actionOps: intent.actionOps,
+                    isClosedLoop: isLoop,
+                    dock: ctxDock,
+                    targets: ctxTargets,
+                    to: ctxTo,
+                });
+                warnings.push(...applied.warnings);
+
+                const validated = await this.routePlannerService.validateExistingRoute({
+                    waypoints: clonedWps,
+                    heightMode: context!.heightMode || 'RELATIVE',
+                    safetyMargin: context!.safetyMargin ?? 30,
+                    speed: context!.speed ?? 10,
+                });
+
+                const routeResult = {
+                    ...validated,
+                    returnToHome: isLoop,
+                    heightMode: context!.heightMode || 'RELATIVE',
+                    cruiseHeight: context!.cruiseHeight ?? 120,
+                    safetyMarginM: context!.safetyMargin ?? 30,
+                    actionOnlyUpdate: true,
+                };
+
+                const replyLines = ['已更新航点动作（未重新规划航线）：'];
+                if (applied.summaries.length > 0) {
+                    replyLines.push(...applied.summaries.map(s => `• ${s}`));
+                } else {
+                    replyLines.push('• 未匹配到可更新的目标航点');
+                }
+                if (applied.warnings.length > 0) {
+                    replyLines.push(`备注：${applied.warnings.join('；')}。`);
+                }
+
+                return {
+                    status: 'planned',
+                    reply: replyLines.join('\n'),
+                    intentSource,
+                    parsedIntent: intent,
+                    questions: [],
+                    ambiguities: [],
+                    resolvedPlaces,
+                    warnings,
+                    routeResult,
+                    strippedForbiddenFields: strippedForbiddenFields.length ? strippedForbiddenFields : undefined,
+                };
+            } catch (err: any) {
+                return {
+                    status: 'error',
+                    errorCode: 'ACTION_UPDATE_FAILED',
+                    reply: err?.message || '更新航点动作失败，请稍后重试。',
+                    intentSource,
+                    parsedIntent: intent,
+                    questions: [],
+                    ambiguities: [],
+                    resolvedPlaces,
+                    warnings,
+                    strippedForbiddenFields: strippedForbiddenFields.length ? strippedForbiddenFields : undefined,
+                };
+            }
         }
 
         // 1. 先解析地名与道路名（查 PostGIS）
@@ -1494,9 +2075,20 @@ export class RouteChatService {
 
         const effectiveHeight = intent.cruiseHeight ?? context?.cruiseHeight ?? null;
         const effectiveSpeed = intent.speed ?? context?.speed ?? null;
-        const effectiveHeightMode: 'RELATIVE' | 'ASL' = intent.heightMode ?? context?.heightMode ?? 'RELATIVE';
+        let effectiveHeightMode: 'RELATIVE' | 'ASL' = intent.heightMode ?? context?.heightMode ?? 'RELATIVE';
         const effectiveSafetyMargin = intent.safetyMargin ?? context?.safetyMargin ?? 30;
         const effectiveAvoidWarningZones = Boolean(intent.avoidWarningZones ?? context?.avoidWarningZones ?? false);
+
+        if (
+            effectiveHeightMode === 'ASL' &&
+            effectiveHeight !== null &&
+            effectiveHeight < 500 &&
+            !/(?:海拔|ASL|绝对高度)/i.test(message)
+        ) {
+            effectiveHeightMode = 'RELATIVE';
+            intent.heightMode = 'RELATIVE';
+            warnings.push(`未提及海拔/ASL 且高度 ${effectiveHeight}m 小于地面海拔，已自动按相对起飞高度模式规划`);
+        }
 
         if (effectiveHeight === null) {
             questions.push({
@@ -1573,7 +2165,24 @@ export class RouteChatService {
 
         try {
             const routeResult = await this.routePlannerService.planRoute(planPayload);
-            const reply = this.buildPlannedReply({
+            let actionSummaries: string[] = [];
+            if (Array.isArray(routeResult?.waypoints) && routeResult.waypoints.length > 0) {
+                // 改高度/速度重算时按坐标近距保留之前已配置的航点动作
+                this.inheritActionsFromPrevious(routeResult.waypoints, context?.currentWaypoints);
+                if (intent.actionOps.length > 0) {
+                    const applied = this.applyActionOpsToWaypoints({
+                        waypoints: routeResult.waypoints,
+                        actionOps: intent.actionOps,
+                        isClosedLoop: Boolean(routeResult?.returnToHome ?? isClosedLoop),
+                        dock,
+                        targets: viaPointsForPlan,
+                        to: toForPlan,
+                    });
+                    actionSummaries = applied.summaries;
+                    warnings.push(...applied.warnings);
+                }
+            }
+            const baseReply = this.buildPlannedReply({
                 isClosedLoop: Boolean(routeResult?.returnToHome ?? isClosedLoop),
                 dockName: dock.name,
                 targetNames: viaPointsForPlan.map(p => p.name),
@@ -1585,6 +2194,10 @@ export class RouteChatService {
                 routeResult,
                 warnings,
             });
+            const reply =
+                actionSummaries.length > 0
+                    ? `${baseReply}\n航点动作：\n${actionSummaries.map(s => `• ${s}`).join('\n')}`
+                    : baseReply;
 
             return {
                 status: 'planned',
