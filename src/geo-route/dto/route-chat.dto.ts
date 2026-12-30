@@ -6,6 +6,7 @@ import {
     IsIn,
     IsNotEmpty,
     IsNumber,
+    IsObject,
     IsOptional,
     IsString,
     Max,
@@ -39,6 +40,26 @@ export class NamedPointDto {
     @IsString()
     @MaxLength(64)
     name?: string;
+}
+
+export class RouteChatValidationSummaryDto {
+    @IsOptional()
+    @IsNumber()
+    @Min(0)
+    totalDistanceM?: number;
+
+    @IsOptional()
+    @IsNumber()
+    @Min(0)
+    estimatedTimeSec?: number;
+
+    @IsOptional()
+    @IsBoolean()
+    passed?: boolean;
+
+    @IsOptional()
+    @IsBoolean()
+    isSimulated?: boolean;
 }
 
 export class RouteChatContextDto {
@@ -101,6 +122,16 @@ export class RouteChatContextDto {
     @ValidateNested({ each: true })
     @Type(() => WaypointInputDto)
     currentWaypoints?: WaypointInputDto[];
+
+    @IsOptional()
+    @IsString()
+    @MaxLength(120)
+    savedRouteName?: string;
+
+    @IsOptional()
+    @ValidateNested()
+    @Type(() => RouteChatValidationSummaryDto)
+    validationSummary?: RouteChatValidationSummaryDto;
 }
 
 export class ConfirmPlaceSelectionDto {
@@ -116,6 +147,22 @@ export class ConfirmPlaceSelectionDto {
     @IsNotEmpty()
     @MaxLength(64)
     placeId: string;
+}
+
+export class PendingToolCallDto {
+    @IsOptional()
+    @IsString()
+    @MaxLength(64)
+    id?: string;
+
+    @IsString()
+    @IsNotEmpty()
+    @MaxLength(64)
+    name: string;
+
+    @IsOptional()
+    @IsObject()
+    arguments?: Record<string, any>;
 }
 
 export class RouteChatDto {
@@ -142,4 +189,11 @@ export class RouteChatDto {
     @ValidateNested({ each: true })
     @Type(() => ConfirmPlaceSelectionDto)
     confirmPlaceSelections?: ConfirmPlaceSelectionDto[];
+
+    @IsOptional()
+    @IsArray()
+    @ArrayMaxSize(6)
+    @ValidateNested({ each: true })
+    @Type(() => PendingToolCallDto)
+    pendingToolCalls?: PendingToolCallDto[];
 }

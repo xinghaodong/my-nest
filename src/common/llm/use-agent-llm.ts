@@ -17,8 +17,50 @@ export interface LlmCallOptions {
     signal?: AbortSignal;
 }
 
+export interface LlmToolDefinition {
+    type: 'function';
+    function: {
+        name: string;
+        description: string;
+        parameters: Record<string, any>;
+    };
+}
+
+export interface LlmToolCall {
+    id: string;
+    name: string;
+    arguments: Record<string, any>;
+}
+
+export interface LlmChatMessage {
+    role: 'system' | 'user' | 'assistant';
+    content: string;
+}
+
+export interface LlmToolCallOptions {
+    temperature?: number;
+    timeoutMs?: number;
+    model?: string;
+    preferredProvider?: 'zhipu' | 'deepseek' | 'openai';
+    toolChoice?: 'auto' | 'none' | 'required';
+    signal?: AbortSignal;
+}
+
+export interface LlmToolCallResponse {
+    content: string;
+    toolCalls: LlmToolCall[];
+    provider: string;
+    model: string;
+    durationMs: number;
+}
+
 export interface UseAgentLlmReturn {
     callModelApi: (systemPrompt: string, userPrompt: string, options?: LlmCallOptions) => Promise<string>;
+    callModelWithTools: (
+        messages: LlmChatMessage[],
+        tools: LlmToolDefinition[],
+        options?: LlmToolCallOptions,
+    ) => Promise<LlmToolCallResponse>;
     callZhipuDirect: (systemPrompt: string, userPrompt: string, options?: LlmCallOptions) => Promise<string>;
     callOllamaDirect: (systemPrompt: string, userPrompt: string, options?: LlmCallOptions) => Promise<string>;
     callDeepseekDirect: (systemPrompt: string, userPrompt: string, options?: LlmCallOptions) => Promise<string>;
@@ -543,8 +585,172 @@ export function useAgentLlm(roleTag: string = 'AI智能体'): UseAgentLlmReturn 
         return parsed as T;
     }
 
+    /**
+     * 通用 OpenAI 兼容 Tool Calling 调用器（支持 DeepSeek / 中转站 / 智谱 GLM-4 原生 tools）
+     */
+    async function requestOpenAiToolCall(params: {
+        providerLabel: string;
+        endpointUrl: string;
+        apiKey: string;
+        modelName: string;
+        timeoutMs: number;
+        messages: LlmChatMessage[];
+        tools: LlmToolDefinition[];
+        options?: LlmToolCallOptions;
+    }): Promise<LlmToolCallResponse> {
+        const { providerLabel, endpointUrl, apiKey, modelName, timeoutMs, messages, tools, options } = params;
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+        const onExternalAbort = () => controller.abort();
+        options?.signal?.addEventListener('abort', onExternalAbort, { once: true });
+        const startTime = Date.now();
+
+        try {
+            const response = await fetch(endpointUrl, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    Authorization: `Bearer ${apiKey}`,
+                },
+                body: JSON.stringify({
+                    model: modelName,
+                    messages,
+                    tools,
+                    tool_choice: options?.toolChoice ?? 'auto',
+                    temperature: options?.temperature ?? 0.05,
+                    stream: false,
+                }),
+                signal: controller.signal,
+            });
+
+            if (!response.ok) {
+                const errText = await response.text().catch(() => '');
+                throw new Error(`${providerLabel} ToolCall API 响应错误: ${response.status} - ${errText}`);
+            }
+
+            const data: any = await response.json();
+            const msg = data?.choices?.[0]?.message || {};
+            const rawContent = typeof msg.content === 'string' ? msg.content.trim() : '';
+            const rawCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
+            const toolCalls: LlmToolCall[] = [];
+
+            for (const tc of rawCalls) {
+                const name = tc?.function?.name;
+                if (typeof name !== 'string' || !name.trim()) continue;
+                const rawArgs = tc?.function?.arguments;
+                let parsedArgs: Record<string, any> = {};
+                if (typeof rawArgs === 'string' && rawArgs.trim()) {
+                    try {
+                        const obj = JSON.parse(rawArgs);
+                        if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+                            parsedArgs = obj;
+                        }
+                    } catch {
+                        console.warn(`⚠️ [useAgentLlm:${roleTag}] 跳过参数 JSON 非法的 tool_call: ${name}`);
+                        continue;
+                    }
+                } else if (rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)) {
+                    parsedArgs = rawArgs;
+                }
+                toolCalls.push({
+                    id: String(tc?.id || `call_${toolCalls.length}`),
+                    name: name.trim(),
+                    arguments: parsedArgs,
+                });
+            }
+
+            const durationMs = Date.now() - startTime;
+            const callSummary = toolCalls.length
+                ? toolCalls.map(c => `${c.name}(${JSON.stringify(c.arguments).slice(0, 120)})`).join(', ')
+                : '(无工具调用/直出回复)';
+            console.log(`🔧 [useAgentLlm:${roleTag}] ${providerLabel}/${modelName} ToolCall 完成 (${durationMs}ms) -> ${callSummary}`);
+
+            return {
+                content: rawContent,
+                toolCalls,
+                provider: providerLabel,
+                model: modelName,
+                durationMs,
+            };
+        } catch (err: any) {
+            if (options?.signal?.aborted) {
+                throw new DOMException('Aborted', 'AbortError');
+            }
+            if (err?.name === 'AbortError') {
+                throw new Error(`${providerLabel}模型 [${modelName}] ToolCall 超时 (超过 ${timeoutMs / 1000}秒)`);
+            }
+            throw err;
+        } finally {
+            clearTimeout(timeoutId);
+            options?.signal?.removeEventListener('abort', onExternalAbort);
+        }
+    }
+
+    async function callModelWithTools(
+        messages: LlmChatMessage[],
+        tools: LlmToolDefinition[],
+        options?: LlmToolCallOptions,
+    ): Promise<LlmToolCallResponse> {
+        const provider = (options?.preferredProvider || getFreshEnv('MODEL_PROVIDER') || 'zhipu').toLowerCase();
+        const timeoutMs = options?.timeoutMs || 40000;
+        const relayOrDeepseekKey = getFreshEnv('DEEPSEEK_API_KEY') || getFreshEnv('OPENAI_API_KEY');
+        const zhipuKey = getFreshEnv('ZHIPU_API_KEY');
+
+        const runDeepseek = async () => {
+            if (!relayOrDeepseekKey) {
+                throw new Error('未配置 DEEPSEEK_API_KEY / OPENAI_API_KEY');
+            }
+            const rawBaseUrl = getFreshEnv('DEEPSEEK_BASE_URL') || getFreshEnv('OPENAI_BASE_URL') || 'https://api.deepseek.com';
+            const endpointUrl = resolveOpenAiChatEndpoint(rawBaseUrl, 'https://api.deepseek.com');
+            const modelName = options?.model || getFreshEnv('AI_DEEPSEEK_DEFAULT_MODEL') || getFreshEnv('OPENAI_MODEL') || 'deepseek-chat';
+            return requestOpenAiToolCall({
+                providerLabel: 'deepseek',
+                endpointUrl,
+                apiKey: relayOrDeepseekKey,
+                modelName,
+                timeoutMs,
+                messages,
+                tools,
+                options,
+            });
+        };
+
+        const runZhipu = async () => {
+            if (!zhipuKey) {
+                throw new Error('未配置 ZHIPU_API_KEY');
+            }
+            const modelName = options?.model || getFreshEnv('AI_ZP_DEFAULT_MODEL') || 'glm-4-flash';
+            return requestOpenAiToolCall({
+                providerLabel: 'zhipu',
+                endpointUrl: 'https://open.bigmodel.cn/api/paas/v4/chat/completions',
+                apiKey: zhipuKey,
+                modelName,
+                timeoutMs,
+                messages,
+                tools,
+                options,
+            });
+        };
+
+        if (provider === 'deepseek' || provider === 'openai') {
+            try {
+                return await runDeepseek();
+            } catch (dsErr: any) {
+                if (options?.signal?.aborted || !zhipuKey) throw dsErr;
+                console.warn(`⚠️ [useAgentLlm:${roleTag}] DeepSeek ToolCall 异常 (${dsErr.message})，降级智谱`);
+                return await runZhipu();
+            }
+        }
+
+        if (zhipuKey) {
+            return await runZhipu();
+        }
+        return await runDeepseek();
+    }
+
     return {
         callModelApi,
+        callModelWithTools,
         callZhipuDirect,
         callOllamaDirect,
         callDeepseekDirect,
