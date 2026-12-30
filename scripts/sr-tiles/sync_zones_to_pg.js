@@ -41,7 +41,7 @@ async function main() {
     const pool = new Pool({
         host: process.env.PG_HOST || env.PG_HOST || 'localhost',
         port: Number(process.env.PG_PORT || env.PG_PORT || 5432),
-        user: process.env.PG_USER || env.PG_USER || 'postgres',
+        user: process.env.PG_USERNAME || env.PG_USERNAME || 'postgres',
         password: process.env.PG_PASSWORD || env.PG_PASSWORD || '',
         database: process.env.PG_DATABASE || env.PG_DATABASE || 'ai_route',
     });
