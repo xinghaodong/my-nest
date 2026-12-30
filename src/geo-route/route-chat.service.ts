@@ -9,7 +9,7 @@ import { ConfirmPlaceSelectionDto, RouteChatContextDto, RouteChatDto } from './d
 import { haversineDistanceM } from './planner/geo-math';
 import { RoutePlannerService } from './route-planner.service';
 
-export type ChatStatus = 'need_info' | 'need_disambiguation' | 'planned' | 'error';
+export type ChatStatus = 'need_info' | 'need_disambiguation' | 'planned' | 'chat' | 'error';
 export type IntentSource = 'llm' | 'rule-fallback';
 
 export interface ParsedRouteIntent {
@@ -23,7 +23,8 @@ export interface ParsedRouteIntent {
     heightMode: 'RELATIVE' | 'ASL' | null;
     speed: number | null;
     safetyMargin: number | null;
-    actionHint: 'plan' | 'clarify' | 'reset';
+    actionHint: 'plan' | 'clarify' | 'reset' | 'chat';
+    chatReply: string | null;
     missingFields: string[];
 }
 
@@ -131,20 +132,30 @@ export function isPlaceholderPlaceName(raw?: string | null): boolean {
     return false;
 }
 
-const LLM_SYSTEM_PROMPT = `你是无人机航线规划系统的意图解析器（适配 DJI Matrice 4TD 机巢无人机）。
+const DEFAULT_CHAT_REPLY =
+    '我是你的航线小熊助手～一句话就能帮你：① 从起降点规划避障航线（支持沿主干道贴路飞行）；② 随时修改高度、速度、安全余量或增删巡检点；③ 校验通过后导出 DJI Matrice 4TD KMZ 文件。直接告诉我“从哪到哪、飞多高”就行！';
+
+const CHITCHAT_SIGNAL_RE =
+    /(?:你是谁|你叫什么|你能干嘛|你能帮我|你能伴我|能做什么|有什么功能|你会什么|怎么用|使用说明|怎么规划|如何使用|你好|您好|哈喽|在吗|早上好|下午好|晚上好|谢谢|多谢|感谢|辛苦了|好棒|厉害|真聪明|拜拜|再见)/;
+
+const SUSPICIOUS_COORD_RE = /-?\d{2,3}\.\d{3,}/;
+
+const LLM_SYSTEM_PROMPT = `你是无人机航线规划系统的意图解析器（适配 DJI Matrice 4TD 机巢无人机），人设是友善简洁的“航线小熊助手”。
 你的唯一职责是将用户的自然语言指令解析为严格的 JSON 结构化意图对象。
 
 【安全与解析铁律 - 绝对遵守】
 1. 严禁输出任何经纬度、坐标数字、坐标数组、geom、waypoints、path。
 2. 严禁编造里程、耗时、航点数、电量等数值。
 3. 若上下文显示用户已在地图选定坐标（如 hasDock=true 且 dockName=null），不要将“地图/地图点/地图选点/当前机巢/起点/终点”等占位词输出到 dockName/targetNames/toName，保持为 null/[] 即可；仅当用户最新指令明确说出新的真实地名时才填写。
-4. 若用户说“去 A 之前先去 B”或“在 A 前面加上 B”，必须保留当前上下文其他航点并把 B 插在 A 前面放入 targetNames。
-5. 只有用户明确说“沿着/沿/顺着/贴着 XX 路”时才填入 viaRoadNames；若说“先去/再去/去/飞到 长风街”这类出行目标，优先放入 targetNames 而非 viaRoadNames。
-6. 只能输出以下白名单字段的纯 JSON 对象，不要附加解释或 Markdown：
+4. 若用户最新指令明确说了“从 A 起飞/出发 … 到/去 B”，即使上下文已有默认机巢/终点，也必须将 A 填入 dockName、将 B 填入 targetNames（或单程模式填入 toName）。
+5. 若用户说“去 A 之前先去 B”或“在 A 前面加上 B”，必须保留当前上下文其他航点并把 B 插在 A 前面放入 targetNames。
+6. 只有用户明确说“沿着/沿/顺着/贴着 XX 路”时才填入 viaRoadNames；若说“先去/再去/去/飞到 长风街”这类出行目标，优先放入 targetNames 而非 viaRoadNames。
+7. 若用户只是打招呼、问你是谁、问你能干嘛/怎么用、致谢或轻松闲聊（不含任何航线规划/修改指令），设 "actionHint": "chat" 并在 "chatReply" 中用 1~2 句友善中文简短回复（≤120字，严禁出现坐标、里程或虚构航线数字）；否则 "chatReply" 为 null。
+8. 只能输出以下白名单字段的纯 JSON 对象，不要附加解释或 Markdown：
 {
   "dockName": string | null,        // 起飞/降落机巢名称（如"迎泽公园"），未提及为 null
   "targetNames": string[],          // 巡检目标地点名称数组（如["太原站","五一广场"]），未提及为 []
-  "toName": string | null,          // 仅当用户明确要求单程不返航且飞向不同终点时填写，否则为 null
+  "toName": string | null,          // 仅当用户明确要求单程不返航或“从A到B”直飞终点时填写，否则为 null
   "viaRoadNames": string[],         // 沿途飞行的道路名称数组（如["迎泽大街"]），未提及为 []
   "returnToHome": boolean | null,   // 是否闭环返航机巢；说返航/闭环/往返/巡检一圈为 true，说不返航/单程为 false，未提及为 null
   "avoidWarningZones": boolean | null, // 是否避开/绕过警示区；说避开/绕过/绕开警示区为 true，说允许穿过/不避开警示区为 false，未提及为 null
@@ -152,7 +163,8 @@ const LLM_SYSTEM_PROMPT = `你是无人机航线规划系统的意图解析器�
   "heightMode": "RELATIVE" | "ASL" | null, // 提到海拔/ASL 为 "ASL"，提到相对/离地为 "RELATIVE"，未提及为 null
   "speed": number | null,           // 飞行速度（m/s，1~21），未提及为 null
   "safetyMargin": number | null,    // 安全余量/避障距离（米，10~200），未提及为 null
-  "actionHint": "plan" | "clarify" | "reset", // 清空重置为 "reset"，其余规划/补充参数为 "plan"
+  "actionHint": "plan" | "clarify" | "reset" | "chat", // 清空重置为 "reset"，打招呼/问答/闲聊为 "chat"，其余规划/补充参数为 "plan"
+  "chatReply": string | null,       // 仅 actionHint="chat" 时填写简短友善回复（严禁含坐标/数字指标），其余为 null
   "missingFields": string[]         // 认为用户未明确提供的字段名（如 ["target","cruiseHeight","speed"]）
 }`;
 
@@ -169,6 +181,7 @@ function createEmptyIntent(): ParsedRouteIntent {
         speed: null,
         safetyMargin: null,
         actionHint: 'plan',
+        chatReply: null,
         missingFields: [],
     };
 }
@@ -345,8 +358,20 @@ export function sanitizeLlmIntent(rawObj: unknown): {
     intent.speed = parseFiniteInRange(src.speed, 1, 21);
     intent.safetyMargin = parseFiniteInRange(src.safetyMargin, 10, 200);
 
-    if (src.actionHint === 'plan' || src.actionHint === 'clarify' || src.actionHint === 'reset') {
+    if (
+        src.actionHint === 'plan' ||
+        src.actionHint === 'clarify' ||
+        src.actionHint === 'reset' ||
+        src.actionHint === 'chat'
+    ) {
         intent.actionHint = src.actionHint;
+    }
+
+    if (intent.actionHint === 'chat' && typeof src.chatReply === 'string') {
+        const cleanReply = src.chatReply.trim().slice(0, 180);
+        // 安全护栏：闲聊回复禁止夹带疑似经纬度数字
+        intent.chatReply =
+            cleanReply && !SUSPICIOUS_COORD_RE.test(cleanReply) ? cleanReply : DEFAULT_CHAT_REPLY;
     }
 
     if (Array.isArray(src.missingFields)) {
@@ -368,7 +393,8 @@ export function sanitizeLlmIntent(rawObj: unknown): {
             intent.heightMode !== null ||
             intent.speed !== null ||
             intent.safetyMargin !== null ||
-            intent.actionHint === 'reset',
+            intent.actionHint === 'reset' ||
+            intent.actionHint === 'chat',
     );
 
     return {
@@ -389,6 +415,26 @@ export function parseRouteIntentByRules(message: string): ParsedRouteIntent {
     // 0. 重置意图
     if (/^(?:清空|重置|重新规划|重新开始|清除航线)(?:吧|一下|所有|全部)?[。！!]*$/.test(text)) {
         intent.actionHint = 'reset';
+        return intent;
+    }
+
+    // 0b. 轻量闲聊 / 身份问答 / 使用引导（不含航线参数与起终点指令）
+    if (
+        CHITCHAT_SIGNAL_RE.test(text) &&
+        !/(?:起飞|出发|飞往|飞向|飞到|巡检|终点|绕开|避开|\d+\s*(?:m|米|m\/s))/i.test(text)
+    ) {
+        intent.actionHint = 'chat';
+        if (/(?:谢谢|多谢|感谢|辛苦了)/.test(text)) {
+            intent.chatReply = '不客气呀～随时可以让我帮你改高度、速度、加巡检点或重新规划航线！';
+        } else if (/(?:拜拜|再见)/.test(text)) {
+            intent.chatReply = '拜拜～需要规划航线的时候随时喊我！';
+        } else if (/(?:好棒|厉害|真聪明)/.test(text)) {
+            intent.chatReply = '嘿嘿，谢谢夸奖！我会继续帮你把航线算得又稳又准～';
+        } else if (/(?:你好|您好|哈喽|在吗|早上好|下午好|晚上好)/.test(text) && text.length <= 12) {
+            intent.chatReply = '嗨～我在呢！我是航线小熊助手，直接说“从哪到哪、飞多高”就能帮你规划航线啦。';
+        } else {
+            intent.chatReply = DEFAULT_CHAT_REPLY;
+        }
         return intent;
     }
 
@@ -547,6 +593,7 @@ function mergeIntents(base: ParsedRouteIntent, override: ParsedRouteIntent): Par
         speed: override.speed !== null ? override.speed : base.speed,
         safetyMargin: override.safetyMargin !== null ? override.safetyMargin : base.safetyMargin,
         actionHint: override.actionHint,
+        chatReply: override.chatReply ?? null,
         missingFields: override.missingFields,
     };
 }
@@ -784,6 +831,8 @@ export class RouteChatService {
 
                 const rawDockName = context?.dock?.name?.trim() || '';
                 const dockIsPlaceholder = Boolean(context?.dock) && isPlaceholderPlaceName(rawDockName);
+                const rawToName = context?.to?.name?.trim() || '';
+                const toIsPlaceholder = Boolean(context?.to) && isPlaceholderPlaceName(rawToName);
                 const realViaNames = (context?.viaPoints || [])
                     .map(p => p.name?.trim())
                     .filter((n): n is string => Boolean(n) && !isPlaceholderPlaceName(n));
@@ -793,6 +842,11 @@ export class RouteChatService {
                     dockName: context?.dock && !dockIsPlaceholder ? rawDockName : null,
                     ...(dockIsPlaceholder
                         ? { dockNote: '(用户已在地图选定坐标，勿将此当作地名输出到 dockName)' }
+                        : {}),
+                    hasTo: Boolean(context?.to),
+                    toName: context?.to && !toIsPlaceholder ? rawToName : null,
+                    ...(toIsPlaceholder
+                        ? { toNote: '(用户已在地图选定终点坐标，勿将此当作地名输出到 toName)' }
                         : {}),
                     viaPointCount: context?.viaPoints?.length || 0,
                     viaPointNames: realViaNames,
@@ -841,7 +895,8 @@ export class RouteChatService {
                         ruleIntent.cruiseHeight !== null ||
                         ruleIntent.speed !== null ||
                         ruleIntent.safetyMargin !== null ||
-                        ruleIntent.actionHint === 'reset',
+                        ruleIntent.actionHint === 'reset' ||
+                        ruleIntent.actionHint === 'chat',
                 );
 
                 if (sanitized.hasAnySignal || !ruleHasSignal) {
@@ -857,7 +912,44 @@ export class RouteChatService {
             }
         }
 
-        // 若本句不是 reset，历史 user 消息规则结果仅用于补齐缺失标量槽位（禁止把历史正则切歪的 toName/targetNames/viaRoadNames 合并覆盖到当前意图）
+        // 若本句是闲聊/问答，直接返回，禁止用历史航线槽位污染或误触发重新规划
+        if (currentIntent.actionHint === 'chat') {
+            return {
+                intent: {
+                    ...currentIntent,
+                    chatReply: currentIntent.chatReply || ruleIntent.chatReply || DEFAULT_CHAT_REPLY,
+                },
+                intentSource,
+                strippedForbiddenFields,
+            };
+        }
+
+        // 若本句规则明确抓到了新起点（如“从长风桥东广场起飞…”）而 LLM 漏填 dockName，补回避免悄悄复用默认迎泽公园
+        if (currentIntent.actionHint !== 'reset' && !currentIntent.dockName && ruleIntent.dockName) {
+            currentIntent = { ...currentIntent, dockName: ruleIntent.dockName };
+        }
+
+        // 若本句是完整“从 A 起飞/出发…去/到 B”句式且当前为单程模式、LLM 把唯一地点放进 targetNames 而未填 toName，
+        // 则将 B 视为本次单程终点，覆盖页面默认预选的终点（防止拼出“A → B → 默认太原站西广场外围”）
+        if (currentIntent.actionHint !== 'reset' && !currentIntent.toName && currentIntent.dockName) {
+            const hasSingleFreshDest =
+                currentIntent.targetNames.length === 1 &&
+                /(?:起飞|出发)/.test(message) &&
+                !/(?:先去|再去|顺便|途径|途经|经过|加上|插入|并去)/.test(message);
+            const isOpenLoop =
+                currentIntent.returnToHome === false ||
+                (currentIntent.returnToHome === null && context?.returnToHome === false);
+            if (hasSingleFreshDest && isOpenLoop) {
+                currentIntent = {
+                    ...currentIntent,
+                    toName: currentIntent.targetNames[0],
+                    targetNames: [],
+                };
+            }
+        }
+
+        // 若本句不是 reset，历史 user 消息规则结果仅用于补齐“当前 context 也未提供”的缺失标量槽位
+        // 严禁覆盖已存在于 context 的机巢/参数（例如用户已将模糊词「原南站」确认为「太原南站」，改高度时绝不能把「原南站」塞回触发重选）
         if (currentIntent.actionHint !== 'reset' && history.length > 0) {
             let histMerged = createEmptyIntent();
             for (const item of history.slice(-6)) {
@@ -867,23 +959,54 @@ export class RouteChatService {
                     histMerged = createEmptyIntent();
                     continue;
                 }
+                if (hi.actionHint === 'chat') {
+                    continue;
+                }
                 histMerged = mergeIntents(histMerged, hi);
             }
+            const hasCtxDock = Boolean(context?.dock);
+            const hasCtxReturnToHome = typeof context?.returnToHome === 'boolean';
+            const hasCtxAvoidWarning = typeof context?.avoidWarningZones === 'boolean';
+            const hasCtxHeight = context?.cruiseHeight !== undefined && context?.cruiseHeight !== null;
+            const hasCtxHeightMode = context?.heightMode === 'RELATIVE' || context?.heightMode === 'ASL';
+            const hasCtxSpeed = context?.speed !== undefined && context?.speed !== null;
+            const hasCtxMargin = context?.safetyMargin !== undefined && context?.safetyMargin !== null;
+
             currentIntent = {
                 ...currentIntent,
-                dockName: currentIntent.dockName ?? histMerged.dockName,
+                dockName: currentIntent.dockName ?? (hasCtxDock ? null : histMerged.dockName),
                 returnToHome:
-                    currentIntent.returnToHome !== null ? currentIntent.returnToHome : histMerged.returnToHome,
+                    currentIntent.returnToHome !== null
+                        ? currentIntent.returnToHome
+                        : hasCtxReturnToHome
+                          ? null
+                          : histMerged.returnToHome,
                 avoidWarningZones:
                     currentIntent.avoidWarningZones !== null
                         ? currentIntent.avoidWarningZones
-                        : histMerged.avoidWarningZones,
+                        : hasCtxAvoidWarning
+                          ? null
+                          : histMerged.avoidWarningZones,
                 cruiseHeight:
-                    currentIntent.cruiseHeight !== null ? currentIntent.cruiseHeight : histMerged.cruiseHeight,
-                heightMode: currentIntent.heightMode ?? histMerged.heightMode,
-                speed: currentIntent.speed !== null ? currentIntent.speed : histMerged.speed,
+                    currentIntent.cruiseHeight !== null
+                        ? currentIntent.cruiseHeight
+                        : hasCtxHeight
+                          ? null
+                          : histMerged.cruiseHeight,
+                heightMode:
+                    currentIntent.heightMode ?? (hasCtxHeightMode ? null : histMerged.heightMode),
+                speed:
+                    currentIntent.speed !== null
+                        ? currentIntent.speed
+                        : hasCtxSpeed
+                          ? null
+                          : histMerged.speed,
                 safetyMargin:
-                    currentIntent.safetyMargin !== null ? currentIntent.safetyMargin : histMerged.safetyMargin,
+                    currentIntent.safetyMargin !== null
+                        ? currentIntent.safetyMargin
+                        : hasCtxMargin
+                          ? null
+                          : histMerged.safetyMargin,
             };
         }
 
@@ -1111,6 +1234,21 @@ export class RouteChatService {
             };
         }
 
+        // 0b. 轻量闲聊 / 身份问答 / 使用引导（绝不查库、绝不重跑 planRoute）
+        if (intent.actionHint === 'chat') {
+            return {
+                status: 'chat',
+                reply: intent.chatReply || DEFAULT_CHAT_REPLY,
+                intentSource,
+                parsedIntent: intent,
+                questions: [],
+                ambiguities: [],
+                resolvedPlaces,
+                warnings,
+                strippedForbiddenFields: strippedForbiddenFields.length ? strippedForbiddenFields : undefined,
+            };
+        }
+
         // 1. 先解析地名与道路名（查 PostGIS）
         const ambiguities: ChatAmbiguity[] = [];
         const notFoundPlaces: string[] = [];
@@ -1196,13 +1334,16 @@ export class RouteChatService {
                 }));
             }
 
-            // 1c. 单程终点（过滤占位名；同名已带坐标时复用上下文）
+            // 1c. 单程终点（过滤占位名；同名或本句未改终点且当前为单程模式时直接复用上下文）
             const requestedToName =
                 intent.toName && !isPlaceholderPlaceName(intent.toName) ? intent.toName.trim() : null;
             const ctxToName = context?.to?.name?.trim() || '';
+            const effectiveOpenLoop =
+                intent.returnToHome === false ||
+                (intent.returnToHome === null && context?.returnToHome === false);
             const reuseContextTo =
                 Boolean(context?.to) &&
-                intent.returnToHome === false &&
+                effectiveOpenLoop &&
                 (!requestedToName || (ctxToName && !isPlaceholderPlaceName(ctxToName) && requestedToName === ctxToName));
 
             if (reuseContextTo && context?.to) {
