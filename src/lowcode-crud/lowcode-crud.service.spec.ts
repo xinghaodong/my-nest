@@ -360,9 +360,9 @@ describe('LowcodeCrudModule', () => {
             expect(allSql).not.toContain('anotherBad');
             expect(allSql).not.toContain('MacBook');
             expect(allSql).not.toContain('assetName');
-            expect(allSql).toContain('JSON_EXTRACT(record.data, :fPath_0)');
-            expect(qbCalls.some(c => c.params?.fPath_0 === '$.assetName' && c.params?.fVal_0 === '%MacBook%')).toBe(true);
-            expect(qbCalls.some(c => c.params?.fPath_1 === '$.amount' && c.params?.fVal_1_min === 100)).toBe(true);
+            expect(allSql).toContain('record.data ->> :fPath_0');
+            expect(qbCalls.some(c => c.params?.fPath_0 === 'assetName' && c.params?.fVal_0 === '%MacBook%')).toBe(true);
+            expect(qbCalls.some(c => c.params?.fPath_1 === 'amount' && c.params?.fVal_1_min === 100)).toBe(true);
         });
 
         it('enforces required fields and drops unknown keys on createRecord', async () => {

@@ -103,7 +103,7 @@ export class LogicFlowService implements OnModuleInit {
             const myAgentMenu = await this.menuRepo.findOne({ where: { code: 'myAgent' } });
             if (myAgentMenu) {
                 await this.menuRepo.query(
-                    'INSERT IGNORE INTO role_menus_menu (roleId, menuId) SELECT roleId, ? FROM role_menus_menu WHERE menuId = ?',
+                    'INSERT INTO role_menus_menu ("roleId", "menuId") SELECT "roleId", $1 FROM role_menus_menu WHERE "menuId" = $2 ON CONFLICT DO NOTHING',
                     [created.id, myAgentMenu.id],
                 );
             }
@@ -661,7 +661,7 @@ export class LogicFlowService implements OnModuleInit {
             .orderBy('instance.id', 'DESC');
 
         if (title && title.trim()) {
-            qb.andWhere('instance.title LIKE :title', { title: `%${title.trim()}%` });
+            qb.andWhere('instance.title ILIKE :title', { title: `%${title.trim()}%` });
         }
 
         const [data, total] = await qb.getManyAndCount();
@@ -681,16 +681,20 @@ export class LogicFlowService implements OnModuleInit {
                     sub.where('(instance.currentApprovers IS NULL AND instance.currentApproverId = :targetUserId)', {
                         targetUserId,
                     })
-                        // 2. 会签/或签多人待办（MySQL 标准 JSON 数组对象包含检索）
+                        // 2. 会签/或签多人待办（PostgreSQL JSONB 数组对象包含检索，兼容数字与字符串 userId）
                         .orWhere(
-                            `JSON_CONTAINS(instance.currentApprovers, JSON_OBJECT('userId', :targetUserId, 'status', 'pending'))`,
+                            `instance.currentApprovers @> jsonb_build_array(jsonb_build_object('userId', CAST(:targetUserId AS integer), 'status', 'pending'))`,
                             { targetUserId },
+                        )
+                        .orWhere(
+                            `instance.currentApprovers @> jsonb_build_array(jsonb_build_object('userId', CAST(:targetUserIdStr AS text), 'status', 'pending'))`,
+                            { targetUserIdStr: String(targetUserId) },
                         );
                 }),
             );
 
         if (title && title.trim()) {
-            qb.andWhere('instance.title LIKE :title', { title: `%${title.trim()}%` });
+            qb.andWhere('instance.title ILIKE :title', { title: `%${title.trim()}%` });
         }
         return qb;
     }
@@ -701,21 +705,21 @@ export class LogicFlowService implements OnModuleInit {
     private createMyDoneQuery(targetUserId: number, title?: string) {
         const qb = this.instanceRepo.createQueryBuilder('instance').where(
             new Brackets(sub => {
-                sub.where(`JSON_CONTAINS(instance.approvalHistory, JSON_OBJECT('approverId', :uidNum))`, {
+                sub.where(`instance.approvalHistory @> jsonb_build_array(jsonb_build_object('approverId', CAST(:uidNum AS integer)))`, {
                     uidNum: targetUserId,
                 })
-                    .orWhere(`JSON_CONTAINS(instance.approvalHistory, JSON_OBJECT('approverId', :uidStr))`, {
+                    .orWhere(`instance.approvalHistory @> jsonb_build_array(jsonb_build_object('approverId', CAST(:uidStr AS text)))`, {
                         uidStr: String(targetUserId),
                     })
                     .orWhere(
-                        `JSON_CONTAINS(instance.approvalHistory, JSON_OBJECT('specialApproval', JSON_OBJECT('approverId', :uidNum)))`,
+                        `instance.approvalHistory @> jsonb_build_array(jsonb_build_object('specialApproval', jsonb_build_object('approverId', CAST(:uidNum AS integer))))`,
                         { uidNum: targetUserId },
                     );
             }),
         );
 
         if (title && title.trim()) {
-            qb.andWhere('instance.title LIKE :title', { title: `%${title.trim()}%` });
+            qb.andWhere('instance.title ILIKE :title', { title: `%${title.trim()}%` });
         }
         return qb;
     }
@@ -752,7 +756,7 @@ export class LogicFlowService implements OnModuleInit {
                     .createQueryBuilder('instance')
                     .select('instance.id', 'id')
                     .where('instance.id IN (:...ids)', { ids })
-                    .andWhere(`CAST(JSON_UNQUOTE(JSON_EXTRACT(instance.formData, '$._isSuspended')) AS CHAR) = 'true'`)
+                    .andWhere(`COALESCE(instance.formData->>'_isSuspended', 'false') = 'true'`)
                     .getRawMany();
                 suspendedIdSet = new Set(hitRows.map(r => Number(r.id)));
             } catch {
@@ -854,7 +858,7 @@ export class LogicFlowService implements OnModuleInit {
             .orderBy('instance.id', 'DESC');
 
         const hitlTodoCountQb = this.createMyTodoQuery(targetUserId).andWhere(
-            `CAST(JSON_UNQUOTE(JSON_EXTRACT(instance.formData, '$._isSuspended')) AS CHAR) = 'true'`,
+            `COALESCE(instance.formData->>'_isSuspended', 'false') = 'true'`,
         );
 
         const inProgressInitiatedQb = this.instanceRepo

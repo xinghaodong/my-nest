@@ -382,7 +382,7 @@ export class LowcodeCrudService implements OnModuleInit {
 
         const keyword = query.keyword?.trim();
         if (keyword) {
-            qb.andWhere('(page.code LIKE :kw OR page.name LIKE :kw OR page.description LIKE :kw)', {
+            qb.andWhere('(page.code ILIKE :kw OR page.name ILIKE :kw OR page.description ILIKE :kw)', {
                 kw: `%${keyword}%`,
             });
         }
@@ -734,9 +734,9 @@ export class LowcodeCrudService implements OnModuleInit {
                 const orExprs: string[] = [];
                 const kwParams: Record<string, any> = { kwVal: `%${keyword}%` };
                 fallbackFields.forEach((f, idx) => {
-                    const pathParam = `kwPath_${idx}`;
-                    kwParams[pathParam] = `$.${f.key}`;
-                    orExprs.push(`JSON_UNQUOTE(JSON_EXTRACT(record.data, :${pathParam})) LIKE :kwVal`);
+                    const keyParam = `kwPath_${idx}`;
+                    kwParams[keyParam] = f.key;
+                    orExprs.push(`(record.data ->> :${keyParam}) ILIKE :kwVal`);
                 });
                 qb.andWhere(`(${orExprs.join(' OR ')})`, kwParams);
             }
@@ -767,13 +767,13 @@ export class LowcodeCrudService implements OnModuleInit {
 
             const pathParam = `fPath_${paramIdx}`;
             const valParam = `fVal_${paramIdx}`;
-            const jsonPath = `$.${field.key}`;
+            const jsonKey = field.key;
             paramIdx++;
 
             if (field.widgetType === 'checkbox' || field.widgetType === 'cascader' || field.dataType === 'array') {
                 const arrVal = Array.isArray(rawVal) ? rawVal : [rawVal];
                 const subConds: string[] = [];
-                const subParams: Record<string, any> = { [pathParam]: jsonPath };
+                const subParams: Record<string, any> = { [pathParam]: jsonKey };
                 arrVal.forEach((item, subIdx) => {
                     const strTrimmed = typeof item === 'string' ? item.trim() : '';
                     const numericVal =
@@ -786,15 +786,15 @@ export class LowcodeCrudService implements OnModuleInit {
                     if (Number.isFinite(numericVal)) {
                         const numParam = `${valParam}_${subIdx}_num`;
                         const strParam = `${valParam}_${subIdx}_str`;
-                        subParams[numParam] = JSON.stringify(numericVal);
-                        subParams[strParam] = JSON.stringify(String(item));
+                        subParams[numParam] = JSON.stringify([numericVal]);
+                        subParams[strParam] = JSON.stringify([String(item)]);
                         subConds.push(
-                            `(JSON_CONTAINS(record.data, :${numParam}, :${pathParam}) OR JSON_CONTAINS(record.data, :${strParam}, :${pathParam}))`,
+                            `((record.data -> :${pathParam}) @> CAST(:${numParam} AS jsonb) OR (record.data -> :${pathParam}) @> CAST(:${strParam} AS jsonb))`,
                         );
                     } else {
                         const itemParam = `${valParam}_${subIdx}`;
-                        subParams[itemParam] = JSON.stringify(item);
-                        subConds.push(`JSON_CONTAINS(record.data, :${itemParam}, :${pathParam})`);
+                        subParams[itemParam] = JSON.stringify([item]);
+                        subConds.push(`(record.data -> :${pathParam}) @> CAST(:${itemParam} AS jsonb)`);
                     }
                 });
                 if (subConds.length > 0) {
@@ -810,24 +810,24 @@ export class LowcodeCrudService implements OnModuleInit {
                 if (Array.isArray(rawVal) || (rawVal && typeof rawVal === 'object')) {
                     if (start) {
                         const startStr = String(start).trim();
-                        qb.andWhere(
-                            `JSON_UNQUOTE(JSON_EXTRACT(record.data, :${pathParam})) >= :${valParam}_start`,
-                            { [pathParam]: jsonPath, [`${valParam}_start`]: startStr },
-                        );
+                        qb.andWhere(`(record.data ->> :${pathParam}) >= :${valParam}_start`, {
+                            [pathParam]: jsonKey,
+                            [`${valParam}_start`]: startStr,
+                        });
                     }
                     if (end) {
                         const endTrim = String(end).trim();
                         const endStr = endTrim.length === 10 ? `${endTrim} 23:59:59` : endTrim;
-                        qb.andWhere(
-                            `JSON_UNQUOTE(JSON_EXTRACT(record.data, :${pathParam})) <= :${valParam}_end`,
-                            { [pathParam]: jsonPath, [`${valParam}_end`]: endStr },
-                        );
+                        qb.andWhere(`(record.data ->> :${pathParam}) <= :${valParam}_end`, {
+                            [pathParam]: jsonKey,
+                            [`${valParam}_end`]: endStr,
+                        });
                     }
                 } else {
                     const strVal = String(rawVal).trim();
                     if (strVal) {
-                        qb.andWhere(`JSON_UNQUOTE(JSON_EXTRACT(record.data, :${pathParam})) LIKE :${valParam}`, {
-                            [pathParam]: jsonPath,
+                        qb.andWhere(`(record.data ->> :${pathParam}) ILIKE :${valParam}`, {
+                            [pathParam]: jsonKey,
                             [valParam]: `${strVal}%`,
                         });
                     }
@@ -836,6 +836,7 @@ export class LowcodeCrudService implements OnModuleInit {
             }
 
             if (field.widgetType === 'number' || field.widgetType === 'slider' || field.dataType === 'number') {
+                const numExpr = `CASE WHEN (record.data ->> :${pathParam}) ~ '^-?[0-9]+(\\.[0-9]+)?$' THEN CAST(record.data ->> :${pathParam} AS NUMERIC(20, 6)) ELSE NULL END`;
                 if (Array.isArray(rawVal) || (rawVal && typeof rawVal === 'object')) {
                     const rawMin = Array.isArray(rawVal) ? rawVal[0] : rawVal.min;
                     const rawMax = Array.isArray(rawVal) ? rawVal[1] : rawVal.max;
@@ -844,24 +845,24 @@ export class LowcodeCrudService implements OnModuleInit {
                     const min = Number(rawMin);
                     const max = Number(rawMax);
                     if (hasMin && Number.isFinite(min)) {
-                        qb.andWhere(
-                            `CAST(JSON_UNQUOTE(JSON_EXTRACT(record.data, :${pathParam})) AS DECIMAL(20, 6)) >= :${valParam}_min`,
-                            { [pathParam]: jsonPath, [`${valParam}_min`]: min },
-                        );
+                        qb.andWhere(`${numExpr} >= :${valParam}_min`, {
+                            [pathParam]: jsonKey,
+                            [`${valParam}_min`]: min,
+                        });
                     }
                     if (hasMax && Number.isFinite(max)) {
-                        qb.andWhere(
-                            `CAST(JSON_UNQUOTE(JSON_EXTRACT(record.data, :${pathParam})) AS DECIMAL(20, 6)) <= :${valParam}_max`,
-                            { [pathParam]: jsonPath, [`${valParam}_max`]: max },
-                        );
+                        qb.andWhere(`${numExpr} <= :${valParam}_max`, {
+                            [pathParam]: jsonKey,
+                            [`${valParam}_max`]: max,
+                        });
                     }
                 } else {
                     const num = Number(rawVal);
                     if (Number.isFinite(num)) {
-                        qb.andWhere(
-                            `CAST(JSON_UNQUOTE(JSON_EXTRACT(record.data, :${pathParam})) AS DECIMAL(20, 6)) = :${valParam}`,
-                            { [pathParam]: jsonPath, [valParam]: num },
-                        );
+                        qb.andWhere(`${numExpr} = :${valParam}`, {
+                            [pathParam]: jsonKey,
+                            [valParam]: num,
+                        });
                     }
                 }
                 continue;
@@ -877,14 +878,14 @@ export class LowcodeCrudService implements OnModuleInit {
                 if (Array.isArray(rawVal)) {
                     const vals = rawVal.filter(v => v !== undefined && v !== null && v !== '').map(v => String(v));
                     if (vals.length > 0) {
-                        qb.andWhere(`JSON_UNQUOTE(JSON_EXTRACT(record.data, :${pathParam})) IN (:...${valParam})`, {
-                            [pathParam]: jsonPath,
+                        qb.andWhere(`(record.data ->> :${pathParam}) IN (:...${valParam})`, {
+                            [pathParam]: jsonKey,
                             [valParam]: vals,
                         });
                     }
                 } else {
-                    qb.andWhere(`JSON_UNQUOTE(JSON_EXTRACT(record.data, :${pathParam})) = :${valParam}`, {
-                        [pathParam]: jsonPath,
+                    qb.andWhere(`(record.data ->> :${pathParam}) = :${valParam}`, {
+                        [pathParam]: jsonKey,
                         [valParam]: String(rawVal),
                     });
                 }
@@ -894,8 +895,8 @@ export class LowcodeCrudService implements OnModuleInit {
             // 默认文本模糊检索 (input / textarea / richtext)
             const textVal = String(rawVal).trim();
             if (textVal) {
-                qb.andWhere(`JSON_UNQUOTE(JSON_EXTRACT(record.data, :${pathParam})) LIKE :${valParam}`, {
-                    [pathParam]: jsonPath,
+                qb.andWhere(`(record.data ->> :${pathParam}) ILIKE :${valParam}`, {
+                    [pathParam]: jsonKey,
                     [valParam]: `%${textVal}%`,
                 });
             }

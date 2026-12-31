@@ -186,7 +186,7 @@ export class DictService extends BaseService<SysDictType> implements OnModuleIni
             qb.andWhere('item.dictType = :dictType', { dictType: query.dictType.trim() });
         }
         if (query.dictLabel?.trim()) {
-            qb.andWhere('item.dictLabel LIKE :dictLabel', { dictLabel: `%${query.dictLabel.trim()}%` });
+            qb.andWhere('item.dictLabel ILIKE :dictLabel', { dictLabel: `%${query.dictLabel.trim()}%` });
         }
         if (query.status !== undefined && query.status !== null && query.status !== '') {
             qb.andWhere('item.status = :status', { status: String(query.status) });

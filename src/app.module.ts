@@ -67,16 +67,33 @@ import { GeoRouteModule } from './geo-route/geo-route.module';
         TypeOrmModule.forRootAsync({
             imports: [ConfigModule], // 确保 ConfigModule 被导入
             inject: [ConfigService],
-            useFactory: async (configService: ConfigService) => ({
-                type: 'mysql', // 数据库类型 DB_TYPE
-                entities: [__dirname + '/**/*.entity{.ts,.js}'], // 数据表实体，synchronize为true时，自动创建表，生产环境建议关闭
-                host: configService.get('DB_HOST'), // 主机，默认为localhost
-                port: configService.get<number>('DB_PORT'), // 端口号
-                username: configService.get('DB_USERNAME'), // 用户名
-                password: configService.get('DB_PASSWORD'), // 密码
-                database: configService.get('DB_DATABASE'), //数据库名
-                synchronize: true, //根据实体自动创建数据库表， 生产环境建议关闭
-            }),
+            useFactory: async (configService: ConfigService) => {
+                const dbType = String(configService.get<string>('DB_TYPE', 'postgres')).trim().toLowerCase();
+                if (dbType === 'mysql') {
+                    return {
+                        type: 'mysql' as const,
+                        entities: [__dirname + '/**/*.entity{.ts,.js}'],
+                        host: configService.get<string>('DB_HOST'),
+                        port: Number(configService.get<string>('DB_PORT', '3306')),
+                        username: configService.get<string>('DB_USERNAME'),
+                        password: configService.get<string>('DB_PASSWORD'),
+                        database: configService.get<string>('DB_DATABASE'),
+                        synchronize: true,
+                    };
+                }
+                return {
+                    type: 'postgres' as const,
+                    entities: [__dirname + '/**/*.entity{.ts,.js}'],
+                    host: configService.get<string>('PG_HOST') || configService.get<string>('DB_HOST') || '127.0.0.1',
+                    port: Number(configService.get<string>('PG_PORT') || configService.get<string>('DB_PORT') || '5432'),
+                    username:
+                        configService.get<string>('PG_USERNAME') || configService.get<string>('DB_USERNAME') || 'postgres',
+                    password: configService.get<string>('PG_PASSWORD') || configService.get<string>('DB_PASSWORD') || '',
+                    database:
+                        configService.get<string>('PG_DATABASE') || configService.get<string>('DB_DATABASE') || 'ai_route',
+                    synchronize: true,
+                };
+            },
         }),
         InternalusersModule,
         FilelistModule,

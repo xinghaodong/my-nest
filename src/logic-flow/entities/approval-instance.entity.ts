@@ -11,7 +11,7 @@ export class ApprovalInstance {
     @Column({ length: 255 })
     title: string; // 审批标题，例如 "请假申请 - 2025-09-15"
 
-    @Column({ type: 'json', nullable: true })
+    @Column({ type: 'jsonb', nullable: true })
     formData: Record<string, any>; // { startDate: "2025-09-15", days: "1.0", ... }
 
     @Column({ default: '0' }) // 0=AI审核中, 1=待审批, 2=通过, 3=拒绝
@@ -26,7 +26,7 @@ export class ApprovalInstance {
     @Column({ length: 255 })
     userName: string;
 
-    @Column({ type: 'json', nullable: true })
+    @Column({ type: 'jsonb', nullable: true })
     approvalHistory: Record<string, any>[]; // 审批记录
 
     @ManyToOne(() => LogicFlow, logicFlow => logicFlow.instances) // 多对一
@@ -65,7 +65,7 @@ export class ApprovalInstance {
 
     // 🌟 当前节点待审批人状态列表 (用于会签与或签追踪)
     // 结构: [{ userId: number, userName: string, status: 'pending'|'approved'|'rejected', comment?: string, operateTime?: string }]
-    @Column({ type: 'json', nullable: true })
+    @Column({ type: 'jsonb', nullable: true })
     currentApprovers?: Record<string, any>[];
 
     @CreateDateColumn({ type: 'timestamp' })

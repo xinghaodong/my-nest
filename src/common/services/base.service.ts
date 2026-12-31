@@ -93,7 +93,7 @@ export abstract class BaseService<T extends ObjectLiteral> {
         if (keyword && searchFields.length > 0) {
             const orConditions = searchFields.map(field => {
                 const colName = String(field).includes('.') ? String(field) : `${alias}.${String(field)}`;
-                return `${colName} LIKE :keyword`;
+                return `${colName} ILIKE :keyword`;
             });
             qb.andWhere(`(${orConditions.join(' OR ')})`, { keyword: `%${keyword}%` });
         }
@@ -107,7 +107,7 @@ export abstract class BaseService<T extends ObjectLiteral> {
                 if (val !== undefined && val !== null && val !== '') {
                     const paramKey = `like_${queryKey}`;
                     const colName = fieldStr.includes('.') ? fieldStr : `${alias}.${fieldStr}`;
-                    qb.andWhere(`${colName} LIKE :${paramKey}`, { [paramKey]: `%${String(val).trim()}%` });
+                    qb.andWhere(`${colName} ILIKE :${paramKey}`, { [paramKey]: `%${String(val).trim()}%` });
                 }
             }
         }

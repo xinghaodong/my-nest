@@ -16,7 +16,7 @@ export class CrudRecord {
     @Column({ name: 'page_code', length: 100 })
     pageCode: string;
 
-    @Column({ type: 'json' })
+    @Column({ type: 'jsonb' })
     data: Record<string, any>;
 
     @Column({ name: 'created_by', length: 100, nullable: true })

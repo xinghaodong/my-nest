@@ -31,10 +31,10 @@ export class Cesium {
     @Column({ name: 'return_to_home', type: 'boolean', default: false })
     returnToHome: boolean;
 
-    @Column({ name: 'cruise_height', type: 'double', nullable: true })
+    @Column({ name: 'cruise_height', type: 'double precision', nullable: true })
     cruiseHeight: number | null;
 
-    @Column({ name: 'safety_margin', type: 'double', default: 30 })
+    @Column({ name: 'safety_margin', type: 'double precision', default: 30 })
     safetyMargin: number;
 
     @Column({ name: 'is_simulated', type: 'boolean', default: false })

@@ -139,7 +139,7 @@ export class MenusService {
             return cachedMenus;
         }
 
-        console.log(`💾 [MySQL 查库与树构建(按角色)] key: ${cacheKey}`);
+        console.log(`💾 [数据库查库与树构建(按角色)] key: ${cacheKey}`);
 
         let menus = [];
 
@@ -232,7 +232,7 @@ export class MenusService {
     // 删除菜单
     async remove(id: number): Promise<void> {
         // 删除中间表中的关联数据 这里中间表没有实体就用sql语句删除
-        await this.menuRepository.query('DELETE FROM role_menus_menu WHERE menuId = ?', [id]);
+        await this.menuRepository.query('DELETE FROM role_menus_menu WHERE "menuId" = $1', [id]);
         const result = await this.menuRepository.delete(id);
         if (result.affected === 0) {
             throw new HttpException('未找到菜单', 404);

@@ -14,20 +14,20 @@ export class Waypoint {
     @Column('decimal', { precision: 18, scale: 15 })
     longitude: number;
 
-    // 相对/设定高度（兼容历史字段，改为 double 避免丢失小数）
-    @Column({ type: 'double' })
+    // 相对/设定高度（兼容历史字段，改为 double precision 避免丢失小数）
+    @Column({ type: 'double precision' })
     height: number;
 
-    @Column({ name: 'asl_height', type: 'double', nullable: true })
+    @Column({ name: 'asl_height', type: 'double precision', nullable: true })
     aslHeight: number | null;
 
-    @Column({ name: 'ground_asl', type: 'double', nullable: true })
+    @Column({ name: 'ground_asl', type: 'double precision', nullable: true })
     groundAsl: number | null;
 
-    @Column({ type: 'double', nullable: true })
+    @Column({ type: 'double precision', nullable: true })
     speed: number | null;
 
-    @Column({ type: 'double', nullable: true })
+    @Column({ type: 'double precision', nullable: true })
     heading: number | null;
 
     @Column({ type: 'json', nullable: true })

@@ -35,7 +35,7 @@ const geoEntities = [NoFlyZoneGeo, ObstacleGeo, RoadGeo, PlaceGeo, CorridorGeo];
                 }
 
                 if (!password) {
-                    logger.warn('PostGIS (geo) 数据源缺少 PG_PASSWORD，已跳过初始化（不影响默认 MySQL 服务）');
+                    logger.warn('PostGIS (geo) 数据源缺少 PG_PASSWORD，已跳过初始化');
                     return null;
                 }
 
@@ -62,7 +62,7 @@ const geoEntities = [NoFlyZoneGeo, ObstacleGeo, RoadGeo, PlaceGeo, CorridorGeo];
                     logger.log(`✅ PostGIS (geo) 数据源已连接: ${host}:${port}/${database}`);
                     return ds;
                 } catch (err: any) {
-                    logger.error(`❌ PostGIS (geo) 数据源连接失败（不影响默认 MySQL 服务）: ${err?.message || err}`);
+                    logger.error(`❌ PostGIS (geo) 数据源连接失败: ${err?.message || err}`);
                     return null;
                 }
             },

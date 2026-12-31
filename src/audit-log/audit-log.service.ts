@@ -150,10 +150,11 @@ export class AuditLogService extends BaseService<SysAuditLog> implements OnModul
             );
 
             await this.menuRepo.query(
-                `INSERT IGNORE INTO role_menus_menu (roleId, menuId)
-                 SELECT id, ? FROM role
+                `INSERT INTO role_menus_menu ("roleId", "menuId")
+                 SELECT id, $1 FROM role
                  WHERE COALESCE(states, 1) != 0
-                   AND (states = 2 OR name LIKE '%管理员%' OR LOWER(name) LIKE '%admin%')`,
+                   AND (states = 2 OR name LIKE '%管理员%' OR LOWER(name) LIKE '%admin%')
+                 ON CONFLICT DO NOTHING`,
                 [created.id],
             );
 
