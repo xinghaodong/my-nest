@@ -8,6 +8,7 @@ import { RoutePlannerController } from './route-planner.controller';
 import { RoutePlannerService } from './route-planner.service';
 import { RouteChatController } from './route-chat.controller';
 import { RouteChatService } from './route-chat.service';
+import { RouteSttService } from './route-stt.service';
 import { NoFlyZoneGeo } from './entities/no-fly-zone.geo-entity';
 import { ObstacleGeo } from './entities/obstacle.geo-entity';
 import { RoadGeo } from './entities/road.geo-entity';
@@ -69,7 +70,8 @@ const geoEntities = [NoFlyZoneGeo, ObstacleGeo, RoadGeo, PlaceGeo, CorridorGeo];
         GeoRouteService,
         RoutePlannerService,
         RouteChatService,
+        RouteSttService,
     ],
-    exports: [GEO_DATA_SOURCE, GeoRouteService, RoutePlannerService, RouteChatService],
+    exports: [GEO_DATA_SOURCE, GeoRouteService, RoutePlannerService, RouteChatService, RouteSttService],
 })
 export class GeoRouteModule {}
