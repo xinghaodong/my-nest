@@ -125,6 +125,19 @@ export function pointInRing(p: Point2D, ring: Point2D[]): boolean {
 }
 
 /**
+ * 两条线段 ab 与 cd 之间的最短距离（米；相交则返回 0）
+ */
+export function segmentToSegmentDist(a: Point2D, b: Point2D, c: Point2D, d: Point2D): number {
+    if (segmentsIntersect(a, b, c, d)) return 0;
+    return Math.min(
+        pointToSegmentDist(a, c, d),
+        pointToSegmentDist(b, c, d),
+        pointToSegmentDist(c, a, b),
+        pointToSegmentDist(d, a, b),
+    );
+}
+
+/**
  * 线段 ab 到闭合多边形环的最短距离（相交或在内部则返回 0）
  */
 export function segmentToRingDist(a: Point2D, b: Point2D, ring: Point2D[]): number {

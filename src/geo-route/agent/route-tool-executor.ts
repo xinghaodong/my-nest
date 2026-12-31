@@ -1072,12 +1072,22 @@ export class RouteToolExecutor {
             summary.safetyMargin = safetyMargin;
             summary.avoidWarningZones = avoidWarningZones;
 
+            const unfollowedRoads: string[] = Array.isArray(routeResult?.unfollowedViaRoads)
+                ? routeResult.unfollowedViaRoads
+                : [];
+            if (unfollowedRoads.length > 0) {
+                warnings.push(
+                    `因绕行较远或道路不衔接，当前航线未实际经过「${unfollowedRoads.join('、')}」；如需必经，请指定该路上的具体地标或地图点选途经点`,
+                );
+            }
+            const followedRoads = resolvedPlaces.viaRoads.filter(r => !unfollowedRoads.includes(r));
+
             const reply = this.buildPlannedReply({
                 isClosedLoop,
                 dockName: dockState!.name,
                 targetNames: viaPointsForPlan.map(t => t.name),
                 toName: toForPlan?.name || null,
-                viaRoads: resolvedPlaces.viaRoads,
+                viaRoads: followedRoads,
                 cruiseHeight: cruiseHeight!,
                 heightMode,
                 speed: speed!,

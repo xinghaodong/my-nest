@@ -11,7 +11,13 @@ import { DataSource } from 'typeorm';
 import { GEO_DATA_SOURCE } from './geo-route.constants';
 import { CachePlaceDto, ExportKmzDto, PlanRouteDto, ValidateRouteDto } from './dto/route-plan.dto';
 import { MATRICE_4TD_PROFILE } from './planner/drone-profiles';
-import { LonLat, computeBearingDeg, haversineDistanceM } from './planner/geo-math';
+import {
+    LonLat,
+    computeBearingDeg,
+    createLocalProjection,
+    haversineDistanceM,
+    segmentToSegmentDist,
+} from './planner/geo-math';
 import { SpatialNoFlyZone, SpatialObstacle, SpatialRoad, runAStarSegment } from './planner/astar-planner';
 import { RouteWaypoint, validateRoute } from './planner/route-validator';
 import { sanitizeWaypointActions } from './planner/waypoint-actions';
@@ -212,6 +218,51 @@ export class RoutePlannerService implements OnModuleDestroy {
         };
     }
 
+    /**
+     * 检测用户指定但最终航线未实际贴近的道路（全程最近距离 > thresholdM 或被走廊裁掉）
+     */
+    private findUnfollowedViaRoads(
+        requestedRoads: string[],
+        loadedRoads: SpatialRoad[],
+        path: LonLat[],
+        thresholdM = 100,
+    ): string[] {
+        const cleanNames = Array.from(new Set(requestedRoads.map(n => n.trim()).filter(Boolean)));
+        if (cleanNames.length === 0 || path.length < 2) return [];
+
+        const proj = createLocalProjection(path[0].lon, path[0].lat);
+        const localPath = path.map(p => proj.toLocal(p));
+        const localLoaded = loadedRoads.map(r => ({
+            nameLower: (r.name || '').toLowerCase(),
+            pts: r.coords.map(c => proj.toLocal(c)),
+        }));
+
+        const unfollowed: string[] = [];
+        for (const name of cleanNames) {
+            const target = name.toLowerCase();
+            const matched = localLoaded.filter(r => r.nameLower.includes(target) && r.pts.length >= 2);
+            if (matched.length === 0) {
+                unfollowed.push(name);
+                continue;
+            }
+            let near = false;
+            outer: for (let i = 0; i < localPath.length - 1; i++) {
+                const a = localPath[i];
+                const b = localPath[i + 1];
+                for (const road of matched) {
+                    for (let j = 0; j < road.pts.length - 1; j++) {
+                        if (segmentToSegmentDist(a, b, road.pts[j], road.pts[j + 1]) <= thresholdM) {
+                            near = true;
+                            break outer;
+                        }
+                    }
+                }
+            }
+            if (!near) unfollowed.push(name);
+        }
+        return unfollowed;
+    }
+
     async planRoute(dto: PlanRouteDto) {
         const profile = MATRICE_4TD_PROFILE;
 
@@ -398,6 +449,8 @@ export class RoutePlannerService implements OnModuleDestroy {
             .digest('hex')
             .slice(0, 16);
 
+        const unfollowedViaRoads = this.findUnfollowedViaRoads(viaRoads, corridorData.viaRoads, finalPath, 100);
+
         return {
             inputHash,
             returnToHome: isClosedLoop,
@@ -407,6 +460,7 @@ export class RoutePlannerService implements OnModuleDestroy {
             safetyMarginM,
             droneProfile: profile.id,
             gridMeta: chosenMeta,
+            unfollowedViaRoads,
             waypoints,
             validationReport,
         };
